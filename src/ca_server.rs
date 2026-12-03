@@ -23,7 +23,6 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use epics_base_rs::error::DbStatus;
-use epics_base_rs::server::access_security::new_acf_cell;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::pv::{
     ProcessVariable, PvWrite, WriteContext, WriteDone, WriteForward, WriteHook,
@@ -627,12 +626,8 @@ impl CaServer {
             }
         }
         let port = resolve_port(&conf, useenv, isolate);
-        let acf = new_acf_cell(None);
-        let server = block_on(
-            py,
-            RsServer::from_parts(db.clone(), port, None, acf, None, None),
-        )
-        .map_err(map_ca)?;
+        let server = block_on(py, RsServer::from_parts(db.clone(), port, None, None, None))
+            .map_err(map_ca)?;
         let tcp_port = server.tcp_port();
         let udp_port = server.udp_port();
         let server = Arc::new(server);
