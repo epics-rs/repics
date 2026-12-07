@@ -54,8 +54,8 @@ fn marks_for(desc: &FieldDesc, marked: Option<&[String]>) -> BitSet {
 }
 
 fn read_to_value(read: MarkedRead) -> Value {
-    let marks = marks_for(&read.desc, read.marked.as_deref());
-    Value::from_parts(Arc::new(read.desc), read.value, marks)
+    let marks = marks_for(&read.desc, read.marked_paths().as_deref());
+    Value::from_parts(read.desc, read.value, marks)
 }
 
 fn yes(s: &str) -> bool {
