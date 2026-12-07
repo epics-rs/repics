@@ -1384,14 +1384,13 @@ fn pick_union_variant<'a>(
     if let Some((i, (n, d))) = variants.iter().enumerate().find(|(_, (_, d))| loose(d)) {
         return Ok((i, n, d));
     }
-    if obj.cast::<PyDict>().is_ok() {
-        if let Some((i, (n, d))) = variants
+    if obj.cast::<PyDict>().is_ok()
+        && let Some((i, (n, d))) = variants
             .iter()
             .enumerate()
             .find(|(_, (_, d))| matches!(d, FieldDesc::Structure { .. }))
-        {
-            return Ok((i, n, d));
-        }
+    {
+        return Ok((i, n, d));
     }
     Err(PyValueError::new_err(format!(
         "no union member accepts a {}; select one with (name, value)",

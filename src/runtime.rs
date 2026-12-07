@@ -150,10 +150,10 @@ struct CancelRelay {
 #[pymethods]
 impl CancelRelay {
     fn __call__(&mut self, fut: &Bound<'_, PyAny>) -> PyResult<()> {
-        if fut.call_method0("cancelled")?.is_truthy()? {
-            if let Some(tx) = self.cancel_tx.take() {
-                let _ = tx.send(());
-            }
+        if fut.call_method0("cancelled")?.is_truthy()?
+            && let Some(tx) = self.cancel_tx.take()
+        {
+            let _ = tx.send(());
         }
         Ok(())
     }
