@@ -141,17 +141,16 @@ struct Decoder {
 impl Decoder {
     fn decode(
         &mut self,
-        desc: &FieldDesc,
+        desc: &Arc<FieldDesc>,
         body: &[u8],
         order: ByteOrder,
     ) -> Option<(Arc<FieldDesc>, PvField, BitSet)> {
         let desc_arc = match &self.desc {
-            Some(d) if **d == *desc => d.clone(),
+            Some(d) if **d == **desc => d.clone(),
             _ => {
-                let d = Arc::new(desc.clone());
-                self.desc = Some(d.clone());
+                self.desc = Some(desc.clone());
                 self.prior = None;
-                d
+                desc.clone()
             }
         };
         let mut cur = Cursor::new(body);
@@ -182,7 +181,7 @@ async fn open(
         .pvmonitor_raw_frames_handle_with_request(
             &name,
             pv_request,
-            move |desc: &FieldDesc, body, order: ByteOrder| {
+            move |desc: &Arc<FieldDesc>, body, order: ByteOrder| {
                 if let Some((desc, value, changed)) = decoder.decode(desc, body.as_ref(), order) {
                     values.push_value(desc, value, changed);
                 }
