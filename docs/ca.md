@@ -506,7 +506,7 @@ Snapshot 1.5 0 0 None True
 1.5
 None
 connected None None
-CaDisconnected: ('channel disconnected', 192)
+CaDisconnected: ('Virtual circuit disconnect', 192)
 [Snapshot(name="demo:long", value=42, datatype="long", status=0, severity=0), Snapshot(name="demo:str", value='hello', datatype="string", status=0, severity=0)]
 ```
 

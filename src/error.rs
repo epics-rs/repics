@@ -72,18 +72,13 @@ fn map_ca_op(e: RsCaError, op: CaOp) -> PyErr {
         RsCaError::Timeout | RsCaError::ChannelNotFound(_) => {
             CaTimeout::new_err((e.to_string(), ECA_TIMEOUT))
         }
-        RsCaError::Disconnected | RsCaError::Shutdown => {
-            CaDisconnected::new_err((e.to_string(), ECA_DISCONN))
+        RsCaError::Disconnected => {
+            CaDisconnected::new_err((eca_message(ECA_DISCONN).to_string(), ECA_DISCONN))
         }
-        // A status decided by the peer: its libca text is the message. A
-        // monitor reports the circuit going down this way.
+        RsCaError::Shutdown => CaDisconnected::new_err((e.to_string(), ECA_DISCONN)),
+        // A status decided by the peer: its libca text is the message.
         RsCaError::ServerError(code) | RsCaError::WriteFailed(code) => {
-            let text = eca_message(code).to_string();
-            if code == ECA_DISCONN {
-                CaDisconnected::new_err((text, code))
-            } else {
-                CaError::new_err((text, code))
-            }
+            CaError::new_err((eca_message(code).to_string(), code))
         }
         other => {
             let status = other.to_eca_status(op);
