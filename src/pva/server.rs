@@ -32,8 +32,8 @@ use epics_pva_rs::server_native::config::ClientCredentials;
 use epics_pva_rs::server_native::runtime::PvaServer as RsServer;
 use epics_pva_rs::server_native::shared_pv::{MonitorOutbox, MonitorRing, SharedPV, SharedSource};
 use epics_pva_rs::server_native::source::{
-    AccessChecked, AccessGate, ChannelContext, ChannelInvalidator, ChannelSource, Marks,
-    MonitorOptions, MonitorStream, MonitorUpdate, OpError, PostValue, RPC_NOT_IMPLEMENTED,
+    AccessChecked, AccessGate, ChannelContext, ChannelControl, ChannelInvalidator, ChannelSource,
+    Marks, MonitorOptions, MonitorStream, MonitorUpdate, OpError, PostValue, RPC_NOT_IMPLEMENTED,
     SourceRead, SubscriptionSeed, WatermarkEvent, put_denied,
 };
 use epics_pva_rs::server_native::{CompositeSource, DynSource, PvaServerConfig};
@@ -690,7 +690,7 @@ impl ChannelSource for PySource {
         self.inner.notify_monitor_start(name, ctx, start)
     }
 
-    fn notify_channel_open(&self, name: &[u8], _ctx: &ChannelContext) {
+    fn notify_channel_open(&self, name: &[u8], _ctx: &ChannelContext, _channel: &ChannelControl) {
         if let Some(entry) = self.entry(name) {
             self.attached
                 .lock()
@@ -702,7 +702,7 @@ impl ChannelSource for PySource {
         }
     }
 
-    fn notify_channel_close(&self, name: &[u8], _ctx: &ChannelContext) {
+    fn notify_channel_close(&self, name: &[u8], _ctx: &ChannelContext, _channel: &ChannelControl) {
         // Only a served name was attached.
         let Ok(name) = std::str::from_utf8(name) else {
             return;
