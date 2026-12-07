@@ -99,20 +99,19 @@ impl Monitor {
             .iter()
             .filter(|i| matches!(i, Update::Value { .. }))
             .count();
-        if values >= q.limit {
-            if let Some(Update::Value {
+        if values >= q.limit
+            && let Some(Update::Value {
                 desc: tdesc,
                 value: tvalue,
                 changed: tchanged,
             }) = q.items.back_mut()
-            {
-                *tdesc = desc;
-                *tvalue = value;
-                for b in changed.iter() {
-                    tchanged.set(b);
-                }
-                return self.signal(q);
+        {
+            *tdesc = desc;
+            *tvalue = value;
+            for b in changed.iter() {
+                tchanged.set(b);
             }
+            return self.signal(q);
         }
         q.items.push_back(Update::Value {
             desc,

@@ -328,12 +328,12 @@ impl CaPvEntry {
     /// so a later `open` re-adds it.
     fn close(&self, py: Python<'_>) {
         let mut st = self.lock_state();
-        if matches!(&*st, ValueState::Serving(_)) {
-            if let Some(reg) = self.registration() {
-                block_on(py, async move {
-                    reg.db.remove_simple_pv(&reg.name).await;
-                });
-            }
+        if matches!(&*st, ValueState::Serving(_))
+            && let Some(reg) = self.registration()
+        {
+            block_on(py, async move {
+                reg.db.remove_simple_pv(&reg.name).await;
+            });
         }
         *st = ValueState::Closed;
     }
@@ -571,19 +571,19 @@ fn resolve_port(conf: &Option<HashMap<String, String>>, useenv: bool, isolate: b
     const KEYS: [&str; 2] = ["EPICS_CAS_SERVER_PORT", "EPICS_CA_SERVER_PORT"];
     if let Some(c) = conf {
         for k in KEYS {
-            if let Some(v) = c.get(k) {
-                if let Ok(p) = v.trim().parse::<u16>() {
-                    return p;
-                }
+            if let Some(v) = c.get(k)
+                && let Ok(p) = v.trim().parse::<u16>()
+            {
+                return p;
             }
         }
     }
     if useenv {
         for k in KEYS {
-            if let Ok(v) = std::env::var(k) {
-                if let Ok(p) = v.trim().parse::<u16>() {
-                    return p;
-                }
+            if let Ok(v) = std::env::var(k)
+                && let Ok(p) = v.trim().parse::<u16>()
+            {
+                return p;
             }
         }
     }
