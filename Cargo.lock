@@ -572,7 +572,7 @@ checksum = "869b0adbda23651a9c5c0c3d270aac9fcb52e8622a8f2b17e57802d7791962f2"
 
 [[package]]
 name = "epics-base-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -580,6 +580,8 @@ dependencies = [
  "epics-libcom-rs",
  "epics-macros-rs",
  "epics-rtems-boot",
+ "fearless_simd",
+ "fearless_simd_macros",
  "libc",
  "memchr",
  "parking_lot",
@@ -594,10 +596,11 @@ dependencies = [
 
 [[package]]
 name = "epics-ca-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "bytes",
  "chrono",
  "clap",
  "dashmap",
@@ -617,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "epics-libcom-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "chrono",
  "hostname",
@@ -632,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "epics-macros-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -642,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "epics-pva-rs"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -680,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "epics-rtems-boot"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "cc",
  "libc",
@@ -707,6 +710,23 @@ name = "error-code"
 version = "3.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
+
+[[package]]
+name = "fearless_simd"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a7107516a8be9a4ffe92495f3dbfe04348be0ad18f17c67a1d846511f99e599"
+
+[[package]]
+name = "fearless_simd_macros"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e91d94c6885390b81782d7ee60fd6583b33907333a8b340de25ccf468353315"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.5",
+]
 
 [[package]]
 name = "find-msvc-tools"
