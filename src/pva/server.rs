@@ -34,7 +34,7 @@ use epics_pva_rs::server_native::shared_pv::{MonitorOutbox, MonitorRing, SharedP
 use epics_pva_rs::server_native::source::{
     AccessChecked, AccessGate, ChannelContext, ChannelControl, ChannelInvalidator, ChannelSource,
     Marks, MonitorOpen, MonitorOptions, MonitorStream, MonitorUpdate, OpError, PostValue,
-    RPC_NOT_IMPLEMENTED, SourceRead, SubscriptionSeed, WatermarkEvent, put_denied,
+    RPC_NOT_IMPLEMENTED, RightsChanges, SourceRead, SubscriptionSeed, WatermarkEvent, put_denied,
 };
 use epics_pva_rs::server_native::{CompositeSource, DynSource, PvaServerConfig};
 use pyo3::exceptions::PyValueError;
@@ -285,6 +285,7 @@ impl Subscriber {
                     value: PostValue::Owned(value.clone()),
                     marked: Some(Marks::Owned(marked.to_vec())),
                     type_changed: false,
+                    rights_changed: false,
                     overrun: Vec::new(),
                 },
                 false,
@@ -614,6 +615,7 @@ impl ChannelSource for PySource {
                     initial: Some(SourceRead::from(initial)),
                     updates: MonitorStream::Ring(ring),
                     on_start: None,
+                    rights: RightsChanges::Polled,
                 }))
         }
     }
