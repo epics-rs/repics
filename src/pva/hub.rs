@@ -187,9 +187,12 @@ async fn open(
             },
             move |ev: MonitorConnEvent| {
                 conn.push(match ev {
-                    MonitorConnEvent::Connected { peer } => Update::Connected(peer),
+                    MonitorConnEvent::Connected { peer, .. } => Update::Connected(peer),
                     MonitorConnEvent::Disconnected => Update::Disconnected,
                     MonitorConnEvent::Finished => Update::Finished,
+                    // The Decoder takes each update's type from its frame.
+                    MonitorConnEvent::Initialized { .. } => return,
+                    _ => return,
                 })
             },
         )
