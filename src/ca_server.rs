@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use epics_base_rs::error::DbStatus;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::pv::{
-    ProcessVariable, PvWrite, WriteContext, WriteDone, WriteForward, WriteHook,
+    ProcessVariable, PvWrite, WriteContext, WriteDone, WriteHook, forward_at_once,
 };
 use epics_base_rs::types::{EpicsValue, PvString};
 use epics_ca_rs::CaError as RsCaError;
@@ -403,7 +403,7 @@ fn make_hook(
                 // pcas's own `casPV::write` (casPV.cc:107-110).
                 PvWrite::AlarmAck(..) => return Err(DbStatus::CAS_APP_NO_SUPPORT),
             };
-            let forward: WriteForward = Box::new(move |done| {
+            Ok(forward_at_once(move |done| {
                 let op = CaServerOperation {
                     name: name.get().cloned().unwrap_or_default(),
                     value,
@@ -418,8 +418,7 @@ fn make_hook(
                     .map_err(|_| {
                         RsCaError::InvalidValue("SharedPV handler queue is stopped".into())
                     })
-            });
-            Ok(forward)
+            }))
         })
     })
 }

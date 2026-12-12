@@ -33,8 +33,8 @@ use epics_pva_rs::server_native::runtime::PvaServer as RsServer;
 use epics_pva_rs::server_native::shared_pv::{MonitorOutbox, MonitorRing, SharedPV, SharedSource};
 use epics_pva_rs::server_native::source::{
     AccessChecked, AccessGate, ChannelContext, ChannelControl, ChannelInvalidator, ChannelSource,
-    Marks, MonitorOptions, MonitorStream, MonitorUpdate, OpError, PostValue, RPC_NOT_IMPLEMENTED,
-    SourceRead, SubscriptionSeed, WatermarkEvent, put_denied,
+    Marks, MonitorOpen, MonitorOptions, MonitorStream, MonitorUpdate, OpError, PostValue,
+    RPC_NOT_IMPLEMENTED, RightsChanges, SourceRead, SubscriptionSeed, WatermarkEvent, put_denied,
 };
 use epics_pva_rs::server_native::{CompositeSource, DynSource, PvaServerConfig};
 use pyo3::exceptions::PyValueError;
@@ -91,7 +91,7 @@ pub struct ServerOperation {
     marks: BitSet,
     peer: SocketAddr,
     creds: Arc<ClientCredentials>,
-    pv_request: Option<PvField>,
+    pv_request: Option<Arc<PvField>>,
     reply: Mutex<Option<oneshot::Sender<OpReply>>>,
 }
 
@@ -151,7 +151,7 @@ impl ServerOperation {
         let req = self.pv_request.as_ref()?;
         let desc = Arc::new(req.descriptor());
         let marks = all_marks(&desc);
-        Some(Value::from_parts(desc, req.clone(), marks))
+        Some(Value::from_parts(desc, PvField::clone(req), marks))
     }
 
     /// Complete the operation. `error` replies a failure; `value` is the
@@ -285,6 +285,7 @@ impl Subscriber {
                     value: PostValue::Owned(value.clone()),
                     marked: Some(Marks::Owned(marked.to_vec())),
                     type_changed: false,
+                    rights_changed: false,
                     overrun: Vec::new(),
                 },
                 false,
@@ -597,7 +598,7 @@ impl ChannelSource for PySource {
         checked: AccessChecked,
         _ctx: ChannelContext,
         opts: MonitorOptions,
-    ) -> impl std::future::Future<Output = Option<SubscriptionSeed<MonitorUpdate>>> + Send {
+    ) -> impl std::future::Future<Output = MonitorOpen<MonitorUpdate>> + Send {
         let entry = if checked.allows_read() {
             self.entry(checked.pv_name())
         } else {
@@ -605,13 +606,17 @@ impl ChannelSource for PySource {
         };
         let limit = (opts.queue_size as usize).max(1);
         async move {
-            let (initial, ring) =
-                entry?.subscribe(limit, |outbox, _| Subscriber::Marked(outbox))?;
-            Some(SubscriptionSeed {
-                initial: Some(SourceRead::from(initial)),
-                updates: MonitorStream::Ring(ring),
-                on_start: None,
-            })
+            let Some(entry) = entry else {
+                return Ok(None);
+            };
+            Ok(entry
+                .subscribe(limit, |outbox, _| Subscriber::Marked(outbox))
+                .map(|(initial, ring)| SubscriptionSeed {
+                    initial: Some(SourceRead::from(initial)),
+                    updates: MonitorStream::Ring(ring),
+                    on_start: None,
+                    rights: RightsChanges::Polled,
+                }))
         }
     }
 
