@@ -91,7 +91,7 @@ pub struct ServerOperation {
     marks: BitSet,
     peer: SocketAddr,
     creds: Arc<ClientCredentials>,
-    pv_request: Option<PvField>,
+    pv_request: Option<Arc<PvField>>,
     reply: Mutex<Option<oneshot::Sender<OpReply>>>,
 }
 
@@ -151,7 +151,7 @@ impl ServerOperation {
         let req = self.pv_request.as_ref()?;
         let desc = Arc::new(req.descriptor());
         let marks = all_marks(&desc);
-        Some(Value::from_parts(desc, req.clone(), marks))
+        Some(Value::from_parts(desc, PvField::clone(req), marks))
     }
 
     /// Complete the operation. `error` replies a failure; `value` is the
