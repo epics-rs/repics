@@ -91,7 +91,9 @@ A put first opens the operation (connect, the server's INIT reply and, with
 whole put; `connect_timeout` bounds each opening, so with `timeout=None,
 connect_timeout=2.0` a server that is down fails after 2 s instead of being
 written when it returns. A put whose circuit is lost between the two steps
-is opened again while `timeout` has not passed. The entries of a list are
+is opened again while `timeout` has not passed; one whose circuit is lost
+after the value was sent raises `PvaDisconnected`, as the server may or may
+not have executed it. The entries of a list are
 put concurrently, each on its own, so a slow entry does not shorten the
 others' time and a value that cannot be built fails only its own entry;
 with `throw=True` the first failure raises once every entry has finished.

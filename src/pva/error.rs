@@ -41,6 +41,16 @@ pub fn map_pva(e: RsPvaError) -> PyErr {
     }
 }
 
+/// [`map_pva`] for a put whose value was sent already.
+pub fn map_sent(e: RsPvaError) -> PyErr {
+    match e {
+        RsPvaError::Disconnected => PvaDisconnected::new_err(
+            "channel disconnected after the put was sent; it is not known whether it was executed",
+        ),
+        e => map_pva(e),
+    }
+}
+
 /// Bound `fut` by `timeout` seconds, raising `PvaTimeout` on the deadline.
 /// The CA flavour in `crate::runtime::bounded` raises `CaTimeout`, which a
 /// PVA caller must never see.

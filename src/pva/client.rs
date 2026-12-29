@@ -22,7 +22,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 
-use super::error::{PvaError, bounded, map_pva};
+use super::error::{PvaError, bounded, map_pva, map_sent};
 use super::value::{Type, Value};
 use crate::runtime::{block_on, into_py_future, join_all, results_to_py, results_to_py_owned};
 
@@ -215,8 +215,9 @@ impl PvaContext {
     }
 
     /// One put from open to commit; `build(index, op)` returns the `Value`
-    /// to send through the opened op. A put whose circuit is lost before
-    /// its commit completes is opened again while `bounds` has time left.
+    /// to send through the opened op. A put whose circuit is lost before the
+    /// value is sent is opened again while `bounds` has time left; after
+    /// that the server may have done it, so it is not sent twice.
     async fn do_put(
         client: Arc<PvaClient>,
         name: String,
@@ -237,11 +238,14 @@ impl PvaContext {
             .await?;
             let (op, leaves) = build_put(&build, index, op)?;
             let sent = bounded(bounds.left(), async {
-                Ok(op.commit_fields_typed(&leaves).await)
+                Ok(op.send_fields_typed(&leaves).await)
             })
             .await?;
             match sent {
-                Ok(()) => return Ok(()),
+                Ok(sent) => {
+                    return bounded(bounds.left(), async { sent.wait().await.map_err(map_sent) })
+                        .await;
+                }
                 Err(RsPvaError::Disconnected) if !bounds.passed() => continue,
                 Err(e) => return Err(map_pva(e)),
             }

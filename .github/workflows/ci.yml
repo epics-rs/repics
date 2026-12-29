@@ -82,6 +82,8 @@ jobs:
             os: macos-latest
           - name: windows
             os: windows-latest
+            # 1.101.0 crashes building numpy on MSVC, fixed in 1.103 (rust-lang/rust#164207)
+            rust: "1.100.1"
     defaults:
       run:
         shell: bash
@@ -96,6 +98,8 @@ jobs:
           ref: ${{ env.EPICS_RS_REF }}
           path: epics-rs
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ matrix.rust || 'stable' }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -151,6 +155,8 @@ jobs:
             os: macos-latest
           - name: windows
             os: windows-latest
+            # 1.101.0 crashes building numpy on MSVC, fixed in 1.103 (rust-lang/rust#164207)
+            rust: "1.100.1"
     defaults:
       run:
         shell: bash
@@ -165,6 +171,8 @@ jobs:
           ref: ${{ env.EPICS_RS_REF }}
           path: epics-rs
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ matrix.rust || 'stable' }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
