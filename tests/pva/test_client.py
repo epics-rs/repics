@@ -408,6 +408,48 @@ def test_put_while_the_server_is_down_fails_at_the_connect_bound_and_is_never_se
         S.stop()
 
 
+def test_put_whose_server_is_lost_while_it_runs_is_not_sent_again():
+    from p4p.nt import NTScalar
+    from p4p.server import Server
+    from p4p.server.thread import SharedPV
+
+    puts = []
+    first = threading.Event()
+
+    class Slow:
+        def put(self, pv, op):
+            puts.append(op.value())
+            if first.is_set():
+                op.done()
+            first.set()
+
+    pv = SharedPV(handler=Slow(), nt=NTScalar("i"), initial=7)
+    providers = [{"repics-pva-lost:x": pv}]
+    S = Server(providers=providers, isolate=True)
+    conf = S.conf()  # the restart reuses these ports, so the client finds it again
+    lost = []
+
+    def put():
+        try:
+            C.put("repics-pva-lost:x", 8, timeout=20.0)
+        except Disconnected as e:
+            lost.append(str(e))
+
+    try:
+        with Context("pva", conf=conf, useenv=False) as C:
+            t = threading.Thread(target=put)
+            t.start()
+            assert first.wait(10.0)
+            S.stop()
+            S = Server(providers=providers, conf=conf, useenv=False)
+            t.join(30.0)
+            assert C.get("repics-pva-lost:x", timeout=10.0) == 7
+        assert puts == [8]
+        assert lost and "not known whether it was executed" in lost[0]
+    finally:
+        S.stop()
+
+
 def test_connect(ctxt):
     host = ctxt.connect(name("scalar"))
     assert host.startswith("127.0.0.1:")

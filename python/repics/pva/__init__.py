@@ -177,7 +177,9 @@ class Context:
         of it (connect and INIT, before any value is sent), so even with
         ``timeout=None`` a server that is down fails then instead of being
         written when it returns. A put whose circuit is lost between opening
-        and sending is opened again while ``timeout`` has not passed.
+        and sending is opened again while ``timeout`` has not passed; one
+        whose circuit is lost after sending raises ``PvaDisconnected``, as
+        the server may or may not have executed it.
         """
         if _is_list(name):
             if not _is_list(values) or len(values) != len(name):
