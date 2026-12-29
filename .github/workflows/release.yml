@@ -52,6 +52,8 @@ jobs:
           - name: windows-x86_64
             os: windows-latest
             target: x64
+            # 1.101.0 crashes building numpy on MSVC, fixed in 1.103 (rust-lang/rust#164207)
+            rust: "1.100.1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -81,6 +83,7 @@ jobs:
         with:
           working-directory: repics
           target: ${{ matrix.target }}
+          rust-toolchain: ${{ matrix.rust }}
           args: --release --out dist
       - uses: actions/upload-artifact@v4
         with:
