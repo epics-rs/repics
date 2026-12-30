@@ -190,6 +190,16 @@ def test_put_a_member_value_sends_what_is_marked_in_it(ctxt):
         ctxt.put(name("scalar"), {"value": 1.5, "alarm": {"status": 3}})
 
 
+@pytest.mark.parametrize("nothing", [{}, "unmarked"])
+def test_a_put_with_nothing_marked_reaches_the_handler(ctxt, p4p_pvs, nothing):
+    _, pvs, _ = p4p_pvs
+    if nothing == "unmarked":
+        nothing = Value(ctxt.get(name("counted")).raw.type())
+    before = pvs["counted"].current().raw.value
+    ctxt.put(name("counted"), nothing, process=True)
+    assert ctxt.get(name("counted")) == before + 1
+
+
 def test_put_rejected_by_handler(ctxt):
     with pytest.raises(PvaRemoteError, match="too big"):
         ctxt.put(name("scalar"), 1000.0)

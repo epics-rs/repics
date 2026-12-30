@@ -618,13 +618,8 @@ fn join_error(e: tokio::task::JoinError) -> PyErr {
 }
 
 fn put_leaves(value: &Value) -> PyResult<Vec<(String, PutLeaf)>> {
-    let leaves = value.marked_leaves()?;
-    if leaves.is_empty() {
-        return Err(PvaError::new_err(
-            "nothing to put: no field of the Value is marked changed",
-        ));
-    }
-    Ok(leaves
+    Ok(value
+        .marked_leaves()?
         .into_iter()
         .map(|(p, f)| (p, PutLeaf::Typed(f)))
         .collect())
