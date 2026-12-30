@@ -133,11 +133,11 @@ dicts for sub-structures), another `Value` of a compatible type, or
 | union | the selected member's value, `None` when nothing is selected |
 | variant | the stored value, `None` when empty |
 | `get(key, default=None)` | like `dict.get` |
-| `has(key)`, `in`, `keys()`, `items()`, `iter()`, `len()` | the members of this view |
+| `has(key)`, `in`, `keys()`, `items(key=None)`, `iter()`, `len()` | the members of this view; `items` also those of member `key` |
 | `getID()` | the structure id |
 | `type(field=None)` | the `Type` of this view, or the spec of member `field` |
-| `todict(fields=None)` | a `dict`; nested structures become dicts, also those in arrays, unions and variants |
-| `tolist()` | a list of `(name, value)` pairs; nested structures become such lists, also those in arrays, unions and variants |
+| `todict(name=None, wrapper=None, fields=None)` | a `dict` of this view, or of member `name`; nested structures become dicts, also those in arrays, unions and variants. `wrapper` is called with each structure's list of `(name, value)` pairs in place of `dict`. `fields`, or a list in place of `name`, are the members to take |
+| `tolist(name=None)` | a list of `(name, value)` pairs of this view, or of member `name`; nested structures become such lists, also those in arrays, unions and variants |
 | `tostr()`, `str()` | the pvData-style text rendering |
 | `repr()` | `Value("id", <rendering>)` |
 

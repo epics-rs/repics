@@ -392,3 +392,22 @@ def test_nested_structures_become_dicts_or_lists_at_every_depth():
         ("aS", [[("in", [("y", 1)])], None]), ("aU", [[("y", 2)], 3]), ("av", [5, [("q", 4)]]),
         ("s", [("y", 6)]), ("u", [("y", 7)]), ("v", [("q", 4)]),
     ]
+
+
+def test_a_member_is_named_as_in_p4p():
+    S = ("S", None, [("y", "i"), ("z", "i")])
+    V = Value(Type([("i", "i"), ("d", ("S", None, [("s", S)])), ("aS", ("aS", None, S[2]))]), {
+        "i": 5, "d": {"s": {"y": 1}}, "aS": [{"y": 2}],
+    })
+    assert V.todict("d.s") == V.d.todict(name="s") == {"y": 1, "z": 0}
+    assert V.tolist("d.s") == V.items("d.s") == V.d.items("s") == [("y", 1), ("z", 0)]
+    assert (V.todict("i"), V.tolist("i")) == (5, 5)
+    assert V.todict("aS") == [{"y": 2, "z": 0}]
+    assert V.tolist("aS") == [[("y", 2), ("z", 0)]]
+    assert V.todict(["i"]) == V.todict(fields=["i"]) == {"i": 5}
+    assert V.todict("d.s", fields=["z"]) == {"z": 0}
+    assert V.todict("d", tuple) == (("s", (("y", 1), ("z", 0))),)
+    assert V.asSet() == V.changedSet() == {"i", "d.s.y", "aS"}
+    for read in (V.todict, V.tolist, V.items):
+        with pytest.raises(KeyError, match="no such member field .*nope"):
+            read("nope")

@@ -684,14 +684,21 @@ impl Value {
             Some(FieldDesc::Structure { fields, .. }) => {
                 Ok(fields.iter().map(|(n, _)| n.clone()).collect())
             }
-            _ => Err(PyTypeError::new_err("not a structure")),
+            Some(_) => Err(PyTypeError::new_err("not a structure")),
+            None => Err(PyKeyError::new_err(format!(
+                "no such member field {:?}",
+                self.prefix
+            ))),
         }
     }
 
-    fn items(&self, py: Python<'_>) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        self.keys()?
+    /// The members of this structure, or of member `key`.
+    #[pyo3(signature = (key=None))]
+    fn items(&self, py: Python<'_>, key: Option<&str>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        let of = self.view(self.full(key.unwrap_or("")));
+        of.keys()?
             .into_iter()
-            .map(|k| Ok((k.clone(), self.item(py, &k)?)))
+            .map(|k| Ok((k.clone(), of.item(py, &k)?)))
             .collect()
     }
 
@@ -766,6 +773,13 @@ impl Value {
             }
         }
         Ok(false)
+    }
+
+    /// `changedSet`, by the other name p4p has for it.
+    #[allow(non_snake_case)]
+    #[pyo3(signature = (expand=false, parents=false))]
+    fn asSet(&self, py: Python<'_>, expand: bool, parents: bool) -> PyResult<Py<PySet>> {
+        self.changedSet(py, expand, parents)
     }
 
     /// The set of marked field paths, relative to this view.
@@ -873,12 +887,26 @@ impl Value {
         Ok(())
     }
 
-    /// A dict of this structure; nested structures become dicts.
-    #[pyo3(signature = (fields=None))]
-    fn todict(&self, py: Python<'_>, fields: Option<Vec<String>>) -> PyResult<Py<PyAny>> {
+    /// A dict of this structure, or of member `name`; nested structures
+    /// become dicts, or what `wrapper` makes of a list of pairs. A list in
+    /// place of `name` is `fields`, the members to take.
+    #[pyo3(signature = (name=None, wrapper=None, fields=None))]
+    fn todict(
+        &self,
+        py: Python<'_>,
+        name: Option<Names>,
+        wrapper: Option<&Bound<'_, PyAny>>,
+        fields: Option<Vec<String>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (name, fields) = match name {
+            Some(Names::One(name)) => (name, fields),
+            Some(Names::Many(fields)) => (String::new(), Some(fields)),
+            None => (String::new(), fields),
+        };
+        let plain = wrapper.map_or(Plain::Dict, Plain::Wrapped);
         let (desc, root) = self.share();
-        match (located(&desc, &root, &self.prefix)?, fields) {
-            ((desc, field), None) => to_py(py, desc, field, Some(Plain::Dict)),
+        match (located(&desc, &root, &self.full(&name))?, fields) {
+            ((desc, field), None) => to_py(py, desc, field, Some(plain)),
             (
                 (
                     FieldDesc::Structure {
@@ -887,15 +915,17 @@ impl Value {
                     PvField::Structure(s),
                 ),
                 Some(only),
-            ) => members_to_plain(py, members, s, Some(&only), Plain::Dict),
+            ) => members_to_plain(py, members, s, Some(&only), plain),
             _ => Err(PyTypeError::new_err("not a structure")),
         }
     }
 
-    /// A list of `(name, value)` pairs; nested structures become lists.
-    fn tolist(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    /// A list of `(name, value)` pairs of this structure, or of member
+    /// `name`; nested structures become lists.
+    #[pyo3(signature = (name=None))]
+    fn tolist(&self, py: Python<'_>, name: Option<&str>) -> PyResult<Py<PyAny>> {
         let (desc, root) = self.share();
-        let (desc, field) = located(&desc, &root, &self.prefix)?;
+        let (desc, field) = located(&desc, &root, &self.full(name.unwrap_or("")))?;
         to_py(py, desc, field, Some(Plain::List))
     }
 
@@ -993,12 +1023,21 @@ fn detached(desc: &FieldDesc, field: &PvField) -> Value {
     Value::from_parts(Arc::new(desc.clone()), field.clone(), BitSet::new())
 }
 
+/// The first argument of `Value.todict`.
+#[derive(FromPyObject)]
+enum Names {
+    One(String),
+    Many(Vec<String>),
+}
+
 /// What a structure becomes in place of a `Value`, at every depth.
 #[derive(Clone, Copy)]
-enum Plain {
+enum Plain<'a> {
     Dict,
     /// A list of `(name, value)` pairs.
     List,
+    /// What this callable returns for that list.
+    Wrapped(&'a Bound<'a, PyAny>),
 }
 
 /// The members of `s`, or those that `only` names.
@@ -1007,7 +1046,7 @@ fn members_to_plain(
     members: &[(String, FieldDesc)],
     s: &PvStructure,
     only: Option<&[String]>,
-    plain: Plain,
+    plain: Plain<'_>,
 ) -> PyResult<Py<PyAny>> {
     let pairs = members
         .iter()
@@ -1023,7 +1062,8 @@ fn members_to_plain(
             }
             out.into_py_any(py)
         }
-        Plain::List => PyList::new(py, pairs.collect::<PyResult<Vec<_>>>()?)?.into_py_any(py),
+        Plain::List => pairs.collect::<PyResult<Vec<_>>>()?.into_py_any(py),
+        Plain::Wrapped(f) => Ok(f.call1((pairs.collect::<PyResult<Vec<_>>>()?,))?.unbind()),
     }
 }
 
@@ -1036,7 +1076,7 @@ fn to_py(
     py: Python<'_>,
     desc: &FieldDesc,
     field: &PvField,
-    plain: Option<Plain>,
+    plain: Option<Plain<'_>>,
 ) -> PyResult<Py<PyAny>> {
     match (desc, field) {
         (_, PvField::Scalar(v)) => scalar_to_py(py, v),
@@ -1111,7 +1151,11 @@ fn to_py(
     }
 }
 
-fn variant_to_py(py: Python<'_>, v: &VariantValue, plain: Option<Plain>) -> PyResult<Py<PyAny>> {
+fn variant_to_py(
+    py: Python<'_>,
+    v: &VariantValue,
+    plain: Option<Plain<'_>>,
+) -> PyResult<Py<PyAny>> {
     match (&v.desc, &v.value) {
         (_, PvField::Null) => Ok(py.None()),
         (Some(d), f) => to_py(py, d, f, plain),
