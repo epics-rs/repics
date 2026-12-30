@@ -292,6 +292,10 @@ def test_rpc_answered_without_a_value(p4p_conf, policy):
         assert C.rpc(name("command"), arg, throw=False) is None
 
 
+def test_rpc_without_an_argument(ctxt):
+    assert ctxt.rpc(name("echo"), None).todict() == {}
+
+
 def test_monitor(ctxt, p4p_pvs):
     _, pvs, _ = p4p_pvs
     got = []

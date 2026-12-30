@@ -7,7 +7,7 @@ import os
 from functools import partial
 from typing import Any, Callable
 
-from .._repics import PvaDisconnected, PvaError, PvaRemoteError, PvaTimeout, Value
+from .._repics import PvaDisconnected, PvaError, PvaRemoteError, PvaTimeout, Type, Value
 from .._value import Augmented
 from .nt import ClientUnwrapper, buildNT
 
@@ -55,6 +55,11 @@ def put_request(request: str | None, process: Any, wait: bool | None) -> str | N
     proc = {None: "passive", True: "true", False: "false"}[process]
     block = "true" if wait else "false"
     return f"field()record[block={block},process={proc}]"
+
+
+def rpc_argument(value: Value | None) -> Value:
+    """``None`` calls with an empty structure, as in p4p."""
+    return Value(Type([])) if value is None else value
 
 
 def put_plan(

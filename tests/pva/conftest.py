@@ -47,6 +47,13 @@ class _Command:
         op.done()
 
 
+class _Echo:
+    """RPC handler that answers with its argument."""
+
+    def rpc(self, pv, op):
+        op.done(op.value())
+
+
 @pytest.fixture(scope="session")
 def p4p_pvs():
     nt = NTScalar("d", display=True, control=True, valueAlarm=True)
@@ -77,6 +84,7 @@ def p4p_pvs():
         "table": table,
         "ndarray": ndarray,
         "command": SharedPV(handler=_Command(), nt=NTScalar("i"), initial=0),
+        "echo": SharedPV(handler=_Echo(), nt=NTScalar("i"), initial=0),
     }
     provider = StaticProvider("repics-test")
     for name, pv in pvs.items():

@@ -80,6 +80,14 @@ def test_client_rpc_answered_without_a_value(p4p_conf, pvname, policy):
     asyncio.run(main())
 
 
+def test_client_rpc_without_an_argument(p4p_conf, pvname):
+    async def main():
+        async with Context("pva", conf=p4p_conf, useenv=False) as C:
+            assert (await C.rpc(pvname("echo"), None)).todict() == {}
+
+    asyncio.run(main())
+
+
 def test_client_monitor_with_coroutine_callback(p4p_pvs, p4p_conf, pvname):
     async def main():
         got = []

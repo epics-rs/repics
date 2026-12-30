@@ -54,7 +54,7 @@ and the result is a list in the same order.
 | --- | --- |
 | `get(name, request=None, timeout=5.0, throw=True)` | read. `name` may be a list; `request` is then one string for all or a list. Returns the unwrapped value (see [nt.md](nt.md)) or the `Value` when unwrapping is off or the id is unknown |
 | `put(name, values, request=None, timeout=5.0, throw=True, process=None, wait=None, get=True, connect_timeout=None)` | write; see below |
-| `rpc(name, value, request=None, timeout=5.0, throw=True)` | call `name` with `value`, a `Value` (see `nt.NTURI`). The reply is unwrapped like a read; a reply without a value is `None` |
+| `rpc(name, value, request=None, timeout=5.0, throw=True)` | call `name` with `value`, a `Value` (see `nt.NTURI`); `None` sends an empty structure. The reply is unwrapped like a read; a reply without a value is `None` |
 | `info(name, timeout=5.0)` | the server's `Type` for `name` |
 | `connect(name, timeout=5.0)` | wait until `name` is connected; returns the server address as `host:port` |
 | `monitor(name, cb, request=None, notify_disconnect=False, queue=None, limit=None)` | subscribe; see below. The asyncio flavour has no `queue` argument |

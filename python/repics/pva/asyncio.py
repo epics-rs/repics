@@ -15,7 +15,7 @@ from typing import Any, Callable
 
 from .._repics import PvaContext, PvaError, PvaMonitorHub, Type, Value
 from .._monitor import LoopDispatcher, per_loop
-from ._common import Wrapping, effective_conf, put_plan, settle_puts
+from ._common import Wrapping, effective_conf, put_plan, rpc_argument, settle_puts
 from ._common import log as _log
 from ._monitor import SubscriptionBase
 
@@ -138,9 +138,9 @@ class Context:
         results = settle_puts(await self._raw.put_many_async(entries, build, timeout, connect_timeout), throw)
         return results if _is_list(name) else results[0]
 
-    async def rpc(self, name: str, value: Value, request: Any = None, timeout: float | None = 5.0, throw: bool = True) -> Any:
+    async def rpc(self, name: str, value: Value | None, request: Any = None, timeout: float | None = 5.0, throw: bool = True) -> Any:
         async def one() -> Any:
-            V = await self._raw.rpc_async(name, value, request, timeout)
+            V = await self._raw.rpc_async(name, rpc_argument(value), request, timeout)
             return self._wrapping.unwrap(V, name)
 
         return await self._one(one(), throw)

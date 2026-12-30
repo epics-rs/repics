@@ -30,6 +30,7 @@ from ._common import (
     dispatch,
     effective_conf,
     put_plan,
+    rpc_argument,
     settle_puts,
 )
 from ._monitor import SubscriptionBase
@@ -192,10 +193,10 @@ class Context:
         results = settle_puts(self._raw.put_many(entries, build, timeout, connect_timeout), throw)
         return results if _is_list(name) else results[0]
 
-    def rpc(self, name: str, value: Value, request: Any = None, timeout: float | None = 5.0, throw: bool = True) -> Any:
-        """Call ``name`` with argument ``value`` (a ``Value``, see ``nt.NTURI``)."""
+    def rpc(self, name: str, value: Value | None, request: Any = None, timeout: float | None = 5.0, throw: bool = True) -> Any:
+        """Call ``name`` with argument ``value`` (a ``Value``, see ``nt.NTURI``, or None)."""
         return self._one(
-            lambda: self._wrapping.unwrap(self._raw.rpc(name, value, request, timeout), name), throw
+            lambda: self._wrapping.unwrap(self._raw.rpc(name, rpc_argument(value), request, timeout), name), throw
         )
 
     def info(self, name: str, timeout: float | None = 5.0) -> Type:
