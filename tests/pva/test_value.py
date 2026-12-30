@@ -370,3 +370,25 @@ def test_a_dict_is_a_unions_structure_member():
     assert (V.u.y, V.au[0].y, V.au[1]) == (1, 2, 3)
     with pytest.raises(ValueError, match="no union member accepts a dict"):
         Value(Type([("u", ("U", None, [("n", "i")]))])).u = {"y": 1}
+
+
+def test_nested_structures_become_dicts_or_lists_at_every_depth():
+    S = ("S", None, [("y", "i")])
+    U = [("a", S), ("b", "i")]
+    T = Type([
+        ("aS", ("aS", None, [("in", S)])), ("aU", ("aU", None, U)), ("av", "av"),
+        ("s", S), ("u", ("U", None, U)), ("v", "v"),
+    ])
+    other = Value(Type([("q", "i")]), {"q": 4})
+    V = Value(T, {
+        "aS": [{"in": {"y": 1}}, None], "aU": [("a", {"y": 2}), ("b", 3)], "av": [5, other],
+        "s": {"y": 6}, "u": ("a", {"y": 7}), "v": other,
+    })
+    assert V.todict() == {
+        "aS": [{"in": {"y": 1}}, None], "aU": [{"y": 2}, 3], "av": [5, {"q": 4}],
+        "s": {"y": 6}, "u": {"y": 7}, "v": {"q": 4},
+    }
+    assert V.tolist() == [
+        ("aS", [[("in", [("y", 1)])], None]), ("aU", [[("y", 2)], 3]), ("av", [5, [("q", 4)]]),
+        ("s", [("y", 6)]), ("u", [("y", 7)]), ("v", [("q", 4)]),
+    ]

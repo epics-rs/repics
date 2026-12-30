@@ -136,8 +136,8 @@ dicts for sub-structures), another `Value` of a compatible type, or
 | `has(key)`, `in`, `keys()`, `items()`, `iter()`, `len()` | the members of this view |
 | `getID()` | the structure id |
 | `type(field=None)` | the `Type` of this view, or the spec of member `field` |
-| `todict(fields=None)` | a `dict`; nested structures become dicts |
-| `tolist()` | a list of `(name, value)` pairs; nested structures become lists |
+| `todict(fields=None)` | a `dict`; nested structures become dicts, also those in arrays, unions and variants |
+| `tolist()` | a list of `(name, value)` pairs; nested structures become such lists, also those in arrays, unions and variants |
 | `tostr()`, `str()` | the pvData-style text rendering |
 | `repr()` | `Value("id", <rendering>)` |
 
