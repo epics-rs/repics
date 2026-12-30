@@ -97,6 +97,16 @@ def test_ntndarray_round_trip_shape_and_dtype():
     np.testing.assert_array_equal(out, img)
 
 
+def test_an_array_may_lie_anyhow_in_memory():
+    packed = np.frombuffer(b"\0" + np.arange(12, dtype="u2").tobytes(), "<u2", offset=1)
+    assert not packed.flags.aligned
+    for data in packed, np.arange(24, dtype="u2")[::2]:
+        V = NTScalar("aH").wrap(data)
+        np.testing.assert_array_equal(V.value, data)
+        out = NTNDArray().unwrap(NTNDArray().wrap(data.reshape(3, 4)))
+        np.testing.assert_array_equal(out, data.reshape(3, 4))
+
+
 def test_nturi():
     nt = NTURI([("a", "d"), ("b", "s")])
     V = nt.wrap("pv:name", kws={"a": 1.5, "b": "x"})

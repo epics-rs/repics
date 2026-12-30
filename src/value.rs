@@ -134,6 +134,16 @@ pub fn from_py(obj: &Bound<'_, PyAny>) -> PyResult<PutRequest> {
     )))
 }
 
+/// The items of an array, also when it is strided or not aligned in memory.
+pub(crate) fn numpy_items<T: Element + Copy>(a: &PyReadonlyArray1<'_, T>) -> PyResult<Vec<T>> {
+    if let Ok(items) = a.as_slice() {
+        return Ok(items.to_vec());
+    }
+    let packed = PyArray1::<T>::zeros(a.py(), a.len(), false);
+    a.copy_to(&packed)?;
+    Ok(packed.to_vec()?)
+}
+
 fn numpy_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Option<EpicsValue>> {
     macro_rules! try_dtype {
         ($t:ty, $variant:ident) => {
@@ -141,7 +151,7 @@ fn numpy_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Option<EpicsValue>> {
                 if a.ndim() != 1 {
                     return Err(PyTypeError::new_err("only 1-D arrays can be put"));
                 }
-                return Ok(Some(EpicsValue::$variant(a.as_slice()?.to_vec().into())));
+                return Ok(Some(EpicsValue::$variant(numpy_items(&a)?.into())));
             }
         };
     }

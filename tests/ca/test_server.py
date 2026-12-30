@@ -112,6 +112,13 @@ def test_get_array(client):
     np.testing.assert_array_equal(np.asarray(a, dtype="f8"), np.arange(5, dtype="f8"))
 
 
+def test_an_array_may_lie_anyhow_in_memory():
+    packed = np.frombuffer(b"\0" + np.arange(5, dtype="i4").tobytes(), "<i4", offset=1)
+    assert not packed.flags.aligned
+    for data in packed, np.arange(10, dtype="i4")[::2]:
+        np.testing.assert_array_equal(SharedPV(initial=data).current(), data)
+
+
 def test_put_through_handler(client, served):
     _, rec, pvs = served
     client.caput(P + "scalar", 2.5, wait=True)

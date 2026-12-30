@@ -1246,7 +1246,7 @@ fn to_arc<T: Element + Copy + Send + Sync>(
     dtype: &str,
 ) -> PyResult<PvArray<T>> {
     let a = numpy_1d::<T>(py, obj, dtype)?;
-    Ok(a.as_slice()?.to_vec().into())
+    Ok(crate::value::numpy_items(&a)?.into())
 }
 
 pub fn py_to_array(
