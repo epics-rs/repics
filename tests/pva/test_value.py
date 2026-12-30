@@ -314,3 +314,49 @@ def test_bytes_are_the_text_they_hold():
     with pytest.raises(ValueError, match="utf-8"):
         V.s = b"\xff"
     assert V.s == "µm"
+
+
+@pytest.mark.parametrize("to", [
+    [("i", "i"), ("l", "l")],
+    [("s", "s"), ("i", "i"), ("l", "l")],
+])
+def test_a_copied_union_keeps_the_member_it_selects(to):
+    big = 5_000_000_000  # an i would take it, cut to 32 bits
+    A = Value(Type([("d", ("S", None, [
+        ("u", ("U", None, [("i", "i"), ("l", "l")])),
+        ("au", ("aU", None, [("i", "i"), ("l", "l")])),
+    ]))]), {"d": {"u": ("l", big), "au": [("l", big), None]}})
+    B = Value(Type([("d", ("S", None, [("u", ("U", None, to)), ("au", ("aU", None, to))]))]))
+    B.d = A.d
+    assert (B.d.u, B.d.au) == (big, [big, None])
+    assert B.changedSet(expand=True) == {"d.u", "d.au"}
+
+
+@pytest.mark.parametrize("name, value, read", [
+    ("a", "t", lambda f: f),
+    ("b", 3, lambda f: f),
+    ("p", {"y": 1, "z": 2}, lambda f: f.todict()),
+])
+def test_a_copied_union_takes_the_member_of_the_same_type(name, value, read):
+    p, q = ("S", None, [("y", "i")]), ("S", None, [("y", "i"), ("z", "i")])
+    here, there = [("a", "s"), ("b", "i"), ("p", q)], [("a", "i"), ("b", "s"), ("p", p), ("q", q)]
+    A = Value(Type([("d", ("S", None, [("u", ("U", None, here)), ("au", ("aU", None, here))]))]),
+              {"d": {"u": (name, value), "au": [(name, value)]}})
+    B = Value(Type([("d", ("S", None, [("u", ("U", None, there)), ("au", ("aU", None, there))]))]))
+    B.d = A.d
+    assert (read(B.d.u), read(B.d.au[0])) == (value, value)
+    B.d.u, B.d.au = A.d.u, A.d.au
+    assert (read(B.d.u), read(B.d.au[0])) == (value, value)
+
+
+@pytest.mark.parametrize("spec, value, read", [
+    (("U", None, [("a", "i"), ("s", ("S", "sid", [("y", "i")]))]), ("s", {"y": 1}), lambda f: f),
+    (("aU", None, [("a", "i"), ("s", ("S", "sid", [("y", "i")]))]), [("s", {"y": 1})], lambda f: f[0]),
+    ("v", Value(Type([("y", "i")], "sid"), {"y": 1}), lambda f: f),
+    ("av", [Value(Type([("y", "i")], "sid"), {"y": 1})], lambda f: f[0]),
+])
+def test_a_value_with_structures_in_unions_is_assigned(spec, value, read):
+    T = Type([("d", ("S", None, [("f", spec)]))])
+    A = Value(T, {"d": {"f": value}})
+    B = Value(T, {"d": A.d})
+    assert (read(B.d.f).getID(), read(B.d.f).y) == ("sid", 1)

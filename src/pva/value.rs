@@ -14,6 +14,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::mem::discriminant;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use epics_pva_rs::proto::BitSet;
@@ -1391,6 +1392,11 @@ fn pick_union_variant<'a>(
     obj: &Bound<'_, PyAny>,
 ) -> PyResult<(usize, &'a str, &'a FieldDesc)> {
     let wanted = infer_desc(obj)?;
+    if let Some(w @ FieldDesc::Structure { .. }) = &wanted
+        && let Some((i, (n, d))) = variants.iter().enumerate().find(|(_, (_, d))| d == w)
+    {
+        return Ok((i, n, d));
+    }
     let pred = |d: &FieldDesc| -> bool {
         match (&wanted, d) {
             (
@@ -1502,6 +1508,119 @@ struct Change<'a> {
     field: PvField,
 }
 
+fn child<'a>(
+    members: &[(&'a str, &'a FieldDesc, usize)],
+    key: &str,
+) -> PyResult<(&'a str, &'a FieldDesc, usize)> {
+    members
+        .iter()
+        .find(|(n, _, _)| *n == key)
+        .copied()
+        .ok_or_else(|| PyKeyError::new_err(format!("no such member field {key:?}")))
+}
+
+/// `field` as the object that assigns it to a field of type `to`. A bare
+/// value has lost its type, so a union could pick a narrower member for it;
+/// the member that `like_member` finds goes along by name.
+fn member_to_py(
+    py: Python<'_>,
+    to: &FieldDesc,
+    from: &FieldDesc,
+    field: &PvField,
+) -> PyResult<Py<PyAny>> {
+    match (to, from, field) {
+        (
+            FieldDesc::Union { variants: to, .. },
+            FieldDesc::Union { variants, .. },
+            PvField::Union {
+                selector, value, ..
+            },
+        ) => selected_to_py(py, to, variants, *selector, value),
+        (
+            FieldDesc::UnionArray { variants: to, .. },
+            FieldDesc::UnionArray { variants, .. },
+            PvField::UnionArray(items),
+        ) => {
+            let out = items
+                .iter()
+                .map(|it| match it {
+                    Some(it) => selected_to_py(py, to, variants, it.selector, &it.value),
+                    None => Ok(py.None()),
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            out.into_py_any(py)
+        }
+        _ => field_to_py(py, from, field),
+    }
+}
+
+fn selected_to_py(
+    py: Python<'_>,
+    to: &[(String, FieldDesc)],
+    from: &[(String, FieldDesc)],
+    selector: i32,
+    value: &PvField,
+) -> PyResult<Py<PyAny>> {
+    let Some((name, d)) = usize::try_from(selector).ok().and_then(|i| from.get(i)) else {
+        return Ok(py.None());
+    };
+    match like_member(to, name, d) {
+        Some((name, to)) => (name, member_to_py(py, to, d, value)?).into_py_any(py),
+        None => field_to_py(py, d, value),
+    }
+}
+
+/// The member of a union for what member `name` of type `d` holds in another:
+/// one of that type, before all by that name; else a compound of that name.
+fn like_member<'a>(
+    members: &'a [(String, FieldDesc)],
+    name: &str,
+    d: &FieldDesc,
+) -> Option<&'a (String, FieldDesc)> {
+    let named = members.iter().find(|(n, _)| n == name);
+    let compound = !matches!(d, FieldDesc::Scalar(_) | FieldDesc::ScalarArray(_));
+    named
+        .filter(|(_, m)| m == d)
+        .or_else(|| members.iter().find(|(_, m)| m == d))
+        .or(named.filter(|(_, m)| compound && discriminant(m) == discriminant(d)))
+}
+
+/// `convert` for a structure read from a Value.
+fn convert_members<'a>(
+    py: Python<'_>,
+    desc: &'a FieldDesc,
+    names: &[&'a str],
+    bit: usize,
+    from: &FieldDesc,
+    value: &PvField,
+    changes: &mut Vec<Change<'a>>,
+) -> PyResult<()> {
+    let (FieldDesc::Structure { fields, .. }, PvField::Structure(value)) = (from, value) else {
+        return Err(PyTypeError::new_err("not a structure"));
+    };
+    let members = children(desc, bit);
+    for (key, d) in fields {
+        let Some(v) = value.get_field(key) else {
+            continue;
+        };
+        let (name, cdesc, cbit) = child(&members, key)?;
+        let names = [names, &[name]].concat();
+        if let (FieldDesc::Structure { .. }, FieldDesc::Structure { .. }) = (cdesc, d) {
+            convert_members(py, cdesc, &names, cbit, d, v, changes)?;
+        } else if cdesc == d {
+            changes.push(Change {
+                names,
+                bit: cbit,
+                field: v.clone(),
+            });
+        } else {
+            let obj = member_to_py(py, cdesc, d, v)?;
+            convert(py, cdesc, &names, cbit, obj.bind(py), changes)?;
+        }
+    }
+    Ok(())
+}
+
 /// Convert `obj` for the field of type `desc` that `names` lead to (bit index
 /// `bit`) into the changes that assign it.
 fn convert<'a>(
@@ -1516,23 +1635,26 @@ fn convert<'a>(
         FieldDesc::Scalar(st) => PvField::Scalar(py_to_scalar(obj, *st)?),
         FieldDesc::ScalarArray(st) => PvField::ScalarArrayTyped(py_to_array(py, obj, *st)?),
         FieldDesc::Structure { .. } => {
-            let obj = match obj.cast::<Value>() {
-                Ok(v) => v.get().todict(py, None)?.into_bound(py),
-                Err(_) => obj.clone(),
-            };
+            if let Ok(v) = obj.cast::<Value>() {
+                let v = v.get();
+                let (from, root) = v.share();
+                let (Some(from), Some(value)) =
+                    (desc_at(&from, &v.prefix), field_at(&root, &v.prefix))
+                else {
+                    return Err(PyTypeError::new_err("not a structure"));
+                };
+                return convert_members(py, desc, names, bit, from, value, changes);
+            }
             let dict = obj.cast::<PyDict>().map_err(|_| {
                 PyTypeError::new_err(format!(
                     "a structure takes a dict or Value, not {}",
-                    type_name(&obj)
+                    type_name(obj)
                 ))
             })?;
             let members = children(desc, bit);
             for (k, v) in dict.iter() {
                 let key: String = k.extract()?;
-                let &(name, cdesc, cbit) = members
-                    .iter()
-                    .find(|(n, _, _)| *n == key)
-                    .ok_or_else(|| PyKeyError::new_err(format!("no such member field {key:?}")))?;
+                let (name, cdesc, cbit) = child(&members, &key)?;
                 convert(py, cdesc, &[names, &[name]].concat(), cbit, &v, changes)?;
             }
             return Ok(());
