@@ -378,6 +378,29 @@ def test_put_timeout_bounds_the_opening_too(ctxt):
     assert str(ei.value) == "timed out after 0.3 s"
 
 
+def test_put_timeout_names_the_seconds_given_not_what_was_left():
+    from p4p.nt import NTScalar
+    from p4p.server import Server
+    from p4p.server.thread import SharedPV
+
+    class Silent:
+        def put(self, pv, op):
+            pass
+
+    def build(i, op):
+        time.sleep(0.2)  # of the 0.5 s, before the server is asked
+        V = Value(op.type)
+        V.value = 8
+        return V
+
+    pv = SharedPV(handler=Silent(), nt=NTScalar("i"), initial=7)
+    with Server(providers=[{"repics-pva-silent:x": pv}], isolate=True) as S:
+        with Context("pva", conf=S.conf(), useenv=False) as C:
+            C.connect("repics-pva-silent:x", timeout=30.0)
+            (e,) = C._raw.put_many([("repics-pva-silent:x", None, False)], build, timeout=0.5)
+    assert isinstance(e, PvaTimeout) and str(e) == "timed out after 0.5 s"
+
+
 def test_put_while_the_server_is_down_fails_at_the_connect_bound_and_is_never_sent():
     from p4p.nt import NTScalar
     from p4p.server import Server

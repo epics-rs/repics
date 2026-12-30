@@ -51,20 +51,37 @@ pub fn map_sent(e: RsPvaError) -> PyErr {
     }
 }
 
-/// Bound `fut` by `timeout` seconds, raising `PvaTimeout` on the deadline.
+/// `left` seconds to wait, of the `given` ones the caller asked for.
+#[derive(Clone, Copy)]
+pub struct TimeLeft {
+    pub left: f64,
+    pub given: f64,
+}
+
+impl From<f64> for TimeLeft {
+    fn from(secs: f64) -> Self {
+        TimeLeft {
+            left: secs,
+            given: secs,
+        }
+    }
+}
+
+/// Bound `fut` by `timeout`, raising `PvaTimeout` on the deadline.
 /// The CA flavour in `crate::runtime::bounded` raises `CaTimeout`, which a
 /// PVA caller must never see.
-pub async fn bounded<F, T>(timeout: Option<f64>, fut: F) -> PyResult<T>
+pub async fn bounded<B, F, T>(timeout: Option<B>, fut: F) -> PyResult<T>
 where
+    B: Into<TimeLeft>,
     F: std::future::Future<Output = PyResult<T>>,
 {
-    match timeout {
+    match timeout.map(Into::into) {
         None => fut.await,
-        Some(secs) => {
-            let d = std::time::Duration::from_secs_f64(secs.max(0.0));
+        Some(TimeLeft { left, given }) => {
+            let d = std::time::Duration::from_secs_f64(left.max(0.0));
             match tokio::time::timeout(d, fut).await {
                 Ok(r) => r,
-                Err(_) => Err(PvaTimeout::new_err(timed_out_after(secs))),
+                Err(_) => Err(PvaTimeout::new_err(timed_out_after(given))),
             }
         }
     }

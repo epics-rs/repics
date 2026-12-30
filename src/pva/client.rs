@@ -22,7 +22,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 
-use super::error::{PvaError, bounded, map_pva, map_sent};
+use super::error::{PvaError, TimeLeft, bounded, map_pva, map_sent};
 use super::value::{Type, Value};
 use crate::runtime::{block_on, into_py_future, join_all, results_to_py, results_to_py_owned};
 
@@ -198,7 +198,7 @@ impl PvaContext {
         name: String,
         request: Option<PvRequestExpr>,
         fetch: bool,
-        timeout: Option<f64>,
+        timeout: Option<TimeLeft>,
     ) -> PyResult<PutOp> {
         bounded(timeout, async {
             let mut op = client
@@ -510,36 +510,40 @@ impl PutOp {
 /// of which each opening gets at most `connect_timeout`.
 #[derive(Clone, Copy)]
 struct PutBounds {
-    deadline: Option<Instant>,
+    /// When `timeout` ends, and its seconds.
+    deadline: Option<(Instant, f64)>,
     connect: Option<f64>,
 }
 
 impl PutBounds {
     fn new(timeout: Option<f64>, connect_timeout: Option<f64>) -> Self {
         // A timeout too large for an `Instant` is no deadline at all.
-        let deadline = timeout
-            .and_then(|t| Duration::try_from_secs_f64(t.max(0.0)).ok())
-            .and_then(|d| Instant::now().checked_add(d));
+        let deadline = timeout.and_then(|t| {
+            let d = Duration::try_from_secs_f64(t.max(0.0)).ok()?;
+            Some((Instant::now().checked_add(d)?, t))
+        });
         PutBounds {
             deadline,
             connect: connect_timeout,
         }
     }
 
-    fn left(&self) -> Option<f64> {
-        self.deadline
-            .map(|d| d.saturating_duration_since(Instant::now()).as_secs_f64())
+    fn left(&self) -> Option<TimeLeft> {
+        self.deadline.map(|(at, given)| TimeLeft {
+            left: at.saturating_duration_since(Instant::now()).as_secs_f64(),
+            given,
+        })
     }
 
-    fn open(&self) -> Option<f64> {
-        match (self.left(), self.connect) {
-            (Some(left), Some(connect)) => Some(left.min(connect)),
-            (left, connect) => left.or(connect),
+    fn open(&self) -> Option<TimeLeft> {
+        match (self.left(), self.connect.map(TimeLeft::from)) {
+            (Some(all), Some(connect)) if connect.left < all.left => Some(connect),
+            (all, connect) => all.or(connect),
         }
     }
 
     fn passed(&self) -> bool {
-        self.deadline.is_some_and(|d| Instant::now() >= d)
+        self.deadline.is_some_and(|(at, _)| Instant::now() >= at)
     }
 }
 

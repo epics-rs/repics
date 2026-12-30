@@ -256,8 +256,15 @@ struct CaPvEntry {
 }
 
 impl CaPvEntry {
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, ValueState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    /// The only way to the state. It is taken with the GIL released: a caller
+    /// that waited for it with the GIL would stop the one that holds it and
+    /// needs the GIL to return, and with it the whole interpreter.
+    fn with_state<R: Send>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut ValueState) -> R + Send,
+    ) -> R {
+        py.detach(|| f(&mut self.state.lock().unwrap_or_else(|e| e.into_inner())))
     }
 
     fn registration(&self) -> Option<Registration> {
@@ -267,120 +274,101 @@ impl CaPvEntry {
     /// Create the PV in `db` with its write hook and return the live cell.
     fn install(
         &self,
-        py: Python<'_>,
         db: &Arc<PvDatabase>,
         name: &str,
         value: EpicsValue,
     ) -> PyResult<Arc<ProcessVariable>> {
-        let hook = self.hook.clone();
-        let db = db.clone();
-        let name = name.to_string();
-        block_on(py, async move {
-            db.add_pv_with_hook(&name, value, hook)
+        runtime().block_on(async {
+            db.add_pv_with_hook(name, value, self.hook.clone())
                 .await
                 .map_err(map_ca_write)?;
-            db.find_pv(&name)
+            db.find_pv(name)
                 .ok_or_else(|| CaError::new_err(("registered PV not found", 0u32)))
         })
     }
 
     /// p4p `open`: declare the value; a running server serves it at once.
     fn open(&self, py: Python<'_>, value: EpicsValue) -> PyResult<()> {
-        let mut st = self.lock_state();
-        if let ValueState::Serving(pv) = &*st {
-            let pv = pv.clone();
-            drop(st);
-            py.detach(|| pv.set(value));
-            return Ok(());
-        }
-        match self.registration() {
-            // Adopted but currently closed: re-create the cell in the database.
-            Some(reg) => {
-                let pv = self.install(py, &reg.db, &reg.name, value)?;
-                *st = ValueState::Serving(pv);
-            }
-            // Not yet adopted: retain the value until the server picks it up.
-            None => *st = ValueState::Detached(value),
-        }
-        Ok(())
+        self.with_state(py, |st| {
+            *st = match (&*st, self.registration()) {
+                (ValueState::Serving(pv), _) => {
+                    pv.set(value);
+                    return Ok(());
+                }
+                // Adopted but currently closed: re-create the cell in the database.
+                (_, Some(reg)) => ValueState::Serving(self.install(&reg.db, &reg.name, value)?),
+                // Not yet adopted: retain the value until the server picks it up.
+                (_, None) => ValueState::Detached(value),
+            };
+            Ok(())
+        })
     }
 
     /// pvxs `SharedPV::post`: update the value and fan it out to subscribers.
     fn post(&self, py: Python<'_>, value: EpicsValue) -> PyResult<()> {
-        let mut st = self.lock_state();
-        match &*st {
-            ValueState::Serving(pv) => {
-                let pv = pv.clone();
-                drop(st);
-                py.detach(|| pv.set(value));
-                Ok(())
+        self.with_state(py, |st| {
+            match st {
+                ValueState::Serving(pv) => pv.set(value),
+                ValueState::Detached(held) => *held = value,
+                ValueState::Closed => return Err(CaError::new_err(("SharedPV not open", 0u32))),
             }
-            ValueState::Detached(_) => {
-                *st = ValueState::Detached(value);
-                Ok(())
-            }
-            ValueState::Closed => Err(CaError::new_err(("SharedPV not open", 0u32))),
-        }
+            Ok(())
+        })
     }
 
     /// p4p `close`: stop serving. If adopted, remove the PV from the database,
     /// which destroys it and disconnects its clients; the registration is kept
     /// so a later `open` re-adds it.
     fn close(&self, py: Python<'_>) {
-        let mut st = self.lock_state();
-        if matches!(&*st, ValueState::Serving(_))
-            && let Some(reg) = self.registration()
-        {
-            block_on(py, async move {
-                reg.db.remove_simple_pv(&reg.name).await;
-            });
-        }
-        *st = ValueState::Closed;
+        self.with_state(py, |st| {
+            if matches!(st, ValueState::Serving(_))
+                && let Some(reg) = self.registration()
+            {
+                runtime().block_on(reg.db.remove_simple_pv(&reg.name));
+            }
+            *st = ValueState::Closed;
+        });
     }
 
     fn current(&self, py: Python<'_>) -> Option<EpicsValue> {
-        let st = self.lock_state();
-        match &*st {
-            ValueState::Serving(pv) => {
-                let pv = pv.clone();
-                drop(st);
-                Some(py.detach(|| pv.get()))
-            }
+        self.with_state(py, |st| match st {
+            ValueState::Serving(pv) => Some(pv.get()),
             ValueState::Detached(v) => Some(v.clone()),
             ValueState::Closed => None,
-        }
+        })
     }
 
-    fn is_open(&self) -> bool {
-        !matches!(&*self.lock_state(), ValueState::Closed)
+    fn is_open(&self, py: Python<'_>) -> bool {
+        self.with_state(py, |st| !matches!(st, ValueState::Closed))
     }
 
     /// Adopt this PV into a starting server's database under `name`. The PV
     /// must have been opened (it carries a value); a never-opened PV is an
     /// error, as a CA channel cannot be served without one.
     fn adopt(&self, py: Python<'_>, db: &Arc<PvDatabase>, name: &str) -> PyResult<()> {
-        let mut st = self.lock_state();
-        let value = match &*st {
-            ValueState::Detached(v) => v.clone(),
-            ValueState::Serving(_) => {
-                return Err(PyValueError::new_err(format!(
-                    "PV {name:?} is already served"
-                )));
-            }
-            ValueState::Closed => {
-                return Err(PyValueError::new_err(format!(
-                    "PV {name:?} was never opened"
-                )));
-            }
-        };
-        let pv = self.install(py, db, name, value)?;
-        let _ = self.name.set(name.to_string());
-        *self.reg.lock().unwrap_or_else(|e| e.into_inner()) = Some(Registration {
-            db: db.clone(),
-            name: name.to_string(),
-        });
-        *st = ValueState::Serving(pv);
-        Ok(())
+        self.with_state(py, |st| {
+            let value = match st {
+                ValueState::Detached(v) => v.clone(),
+                ValueState::Serving(_) => {
+                    return Err(PyValueError::new_err(format!(
+                        "PV {name:?} is already served"
+                    )));
+                }
+                ValueState::Closed => {
+                    return Err(PyValueError::new_err(format!(
+                        "PV {name:?} was never opened"
+                    )));
+                }
+            };
+            let pv = self.install(db, name, value)?;
+            let _ = self.name.set(name.to_string());
+            *self.reg.lock().unwrap_or_else(|e| e.into_inner()) = Some(Registration {
+                db: db.clone(),
+                name: name.to_string(),
+            });
+            *st = ValueState::Serving(pv);
+            Ok(())
+        })
     }
 }
 
@@ -469,8 +457,8 @@ impl CaSharedPV {
     }
 
     #[pyo3(name = "isOpen")]
-    fn is_open(&self) -> bool {
-        self.entry.is_open()
+    fn is_open(&self, py: Python<'_>) -> bool {
+        self.entry.is_open(py)
     }
 
     /// The current value, or `None` while closed.
