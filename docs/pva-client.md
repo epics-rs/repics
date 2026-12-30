@@ -63,6 +63,7 @@ In the asyncio flavour every method except `monitor` is a coroutine; list
 forms run concurrently. Its `rpc` has `timeout=None` as the default: it
 waits until the command has answered, also for a name that never
 resolves.
+`Context.name` is the provider, `"pva"`.
 
 A name that never resolves raises `PvaTimeout` when the deadline passes.
 A server-side failure raises `PvaRemoteError`. A channel lost while an

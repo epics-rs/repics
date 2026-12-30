@@ -12,6 +12,7 @@ import pytest
 
 from repics import CaError, PvaDisconnected, PvaError, PvaRemoteError, PvaTimeout
 from repics.pva import Cancelled, Context, Disconnected, Finished, Value
+from repics.pva.asyncio import Context as AsyncContext
 from repics.pva.nt import NTURI
 
 IMAGE_SHAPE = (1000, 1000)
@@ -36,6 +37,10 @@ def _wait(pred, timeout=5.0):
             return True
         time.sleep(0.01)
     return False
+
+
+def test_the_context_names_its_provider(ctxt):
+    assert ctxt.name == AsyncContext.name == "pva"
 
 
 def test_get_scalar_metadata(ctxt):

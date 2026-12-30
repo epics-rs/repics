@@ -95,6 +95,8 @@ class Context:
     ``repics.pva.nt.buildNT``); ``unwrap=False`` returns bare ``Value``.
     """
 
+    name = "pva"
+
     def __init__(
         self,
         provider: str = "pva",

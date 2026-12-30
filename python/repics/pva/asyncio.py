@@ -99,6 +99,8 @@ class Subscription(SubscriptionBase):
 class Context:
     """A pvAccess client whose operations are coroutines."""
 
+    name = "pva"
+
     def __init__(
         self,
         provider: str = "pva",
