@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import os
 import sys
 import threading
 import traceback
@@ -73,19 +74,19 @@ class Dispatcher:
     ``add`` and the lookup in ``plan`` share one lock so an item can never
     reach the dispatcher before its subscription is registered.
 
-    Every dispatcher is shut down at interpreter exit: its hub is closed
-    and its thread joined while the interpreter is still whole, so a
-    callback that is running can finish.
+    Every dispatcher that was given a subscription is shut down at
+    interpreter exit: its hub is closed and its thread joined while the
+    interpreter is still whole, so a callback that is running can finish.
     """
 
     def __init__(self, hub: Any) -> None:
         self.hub = hub
         self.subs: dict[int, Any] = {}
         self.lock = threading.Lock()
-        _live.add(self)
 
     def add(self, sub: Any, *args: Any, **kw: Any) -> int:
         """Open ``hub.subscribe(*args, **kw)`` for ``sub``; its id."""
+        _live.add(self)
         with self.lock:
             sid = self.hub.subscribe(*args, **kw)
             self.subs[sid] = sub
@@ -219,6 +220,11 @@ def _shutdown_all() -> None:
 
 
 atexit.register(_shutdown_all)
+
+# A forked child has none of the threads that serve its parent's hubs:
+# closing one would wait for them forever.
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_live.clear)
 
 
 class SubscriptionBase:
