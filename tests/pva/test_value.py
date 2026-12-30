@@ -552,6 +552,57 @@ def test_a_member_is_named_as_in_p4p():
             read("nope")
 
 
+def _enum(**value):
+    E = ("S", "enum_t", [("index", "i"), ("choices", "as")])
+    V = Value(Type([("value", E), ("aS", ("aS", *E[1:])), ("u", ("U", None, [("e", E)]))]), value)
+    V.unmark()
+    return V
+
+
+@pytest.mark.parametrize("given, index", [
+    (1, 1), ("On", 1), (b"On", 1), ("1", 1), ("7", 2), (np.int32(1), 1), (True, 1), (1.7, 1), (9, 9),
+])
+def test_an_enum_takes_an_index_or_a_label(given, index):
+    choices = ["Off", "On", "7"]
+    V = _enum(value={"choices": choices})
+    V["value"] = given
+    assert V.changedSet() == {"value.index"}
+    assert V.todict("value") == {"index": index, "choices": choices}
+    V = _enum(u=("e", {"choices": choices}))
+    V.u = ("e", given)
+    assert V.u.todict() == {"index": index, "choices": choices}
+
+
+def test_an_enum_built_from_an_index_has_no_choices():
+    V = _enum(value=1, aS=[2, "3"], u=("e", 4))
+    assert [e.index for e in (V.value, *V.aS, V.u)] == [1, 2, 3, 4]
+    assert V.value.choices == []
+
+
+@pytest.mark.parametrize("given, error", [
+    ("Of", ValueError), ("", ValueError), (None, TypeError), ([1], TypeError),
+])
+def test_an_enum_refuses_what_names_no_choice(given, error):
+    V = _enum(value={"index": 1, "choices": ["Off", "On"]})
+    with pytest.raises(error):
+        V.value = given
+    with pytest.raises(error):
+        _enum(value=given)
+    assert V.value.index == 1 and not V.changedSet()
+
+
+def test_a_structure_that_is_no_enum_takes_no_number():
+    V = Value(Type([("value", ("S", None, [("index", "i"), ("choices", "as")]))]))
+    with pytest.raises(TypeError, match="a structure takes a dict or Value, not int"):
+        V.value = 1
+
+
+@pytest.mark.parametrize("code, value", [("i", 1), ("s", "On"), ("v", 1)])
+def test_an_enum_takes_no_member_of_another_type(code, value):
+    with pytest.raises(TypeError, match="a structure takes a dict or Value"):
+        Value(_enum().type(), Value(Type([("value", code)]), {"value": value}))
+
+
 def test_a_structure_that_did_not_change_is_passed_on_whole():
     T = Type([("value", "d"), ("alarm", ("S", None, [("severity", "i")]))])
     u = Value(T, {"value": 1, "alarm": {"severity": 2}})

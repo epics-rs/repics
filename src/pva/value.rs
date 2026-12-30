@@ -1738,11 +1738,46 @@ fn convert_members<'a>(
                 field: v.clone(),
             });
         } else {
-            let obj = member_to_py(py, cdesc, d, v)?;
-            convert(py, cdesc, None, &names, cbit, obj.bind(py), changes)?;
+            let obj = member_to_py(py, cdesc, d, v)?.into_bound(py);
+            // A bare value is an enum_t's index only if a program gives it.
+            if matches!(cdesc, FieldDesc::Structure { .. }) && !obj.is_instance_of::<Value>() {
+                return Err(no_structure(&obj));
+            }
+            convert(py, cdesc, None, &names, cbit, &obj, changes)?;
         }
     }
     Ok(())
+}
+
+fn no_structure(obj: &Bound<'_, PyAny>) -> PyErr {
+    PyTypeError::new_err(format!(
+        "a structure takes a dict or Value, not {}",
+        type_name(obj)
+    ))
+}
+
+/// The index of the choice of an `enum_t` that `obj` names; `None` if `obj` is
+/// the index itself, as a number or as text.
+fn choice_index(held: Option<&PvField>, obj: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
+    let Some(label) = text(obj)? else {
+        return Ok(None);
+    };
+    let choices: Vec<_> = match held {
+        Some(PvField::Structure(s)) => match s.get_field("choices") {
+            Some(PvField::ScalarArrayTyped(TypedScalarArray::String(a))) => {
+                a.iter().map(|c| c.as_str_lossy()).collect()
+            }
+            _ => vec![],
+        },
+        _ => vec![],
+    };
+    let found = choices.iter().position(|c| *c == label);
+    if found.is_none() && ScalarValue::parse(ScalarType::Int, &label).is_err() {
+        return Err(PyValueError::new_err(format!(
+            "{label:?} is neither an index nor one of the choices {choices:?}"
+        )));
+    }
+    Ok(found)
 }
 
 /// Convert `obj` for the field of type `desc` that `names` lead to (bit index
@@ -1759,7 +1794,7 @@ fn convert<'a>(
     let field = match desc {
         FieldDesc::Scalar(st) => PvField::Scalar(py_to_scalar(obj, *st)?),
         FieldDesc::ScalarArray(st) => PvField::ScalarArrayTyped(py_to_array(py, obj, *st)?),
-        FieldDesc::Structure { .. } => {
+        FieldDesc::Structure { struct_id, .. } => {
             if let Ok(v) = obj.cast::<Value>() {
                 let v = v.get();
                 let g = v.lock();
@@ -1777,13 +1812,19 @@ fn convert<'a>(
                 };
                 return convert_members(py, desc, names, bit, from, changes);
             }
-            let dict = obj.cast::<PyDict>().map_err(|_| {
-                PyTypeError::new_err(format!(
-                    "a structure takes a dict or Value, not {}",
-                    type_name(obj)
-                ))
-            })?;
             let members = children(desc, bit);
+            let Ok(dict) = obj.cast::<PyDict>() else {
+                if struct_id != "enum_t" {
+                    return Err(no_structure(obj));
+                }
+                let (name, cdesc, cbit) = child(&members, "index")?;
+                let index = match choice_index(held, obj)? {
+                    Some(index) => index.into_bound_py_any(py)?,
+                    None => obj.clone(),
+                };
+                let names = [names, &[name]].concat();
+                return convert(py, cdesc, None, &names, cbit, &index, changes);
+            };
             for (k, v) in dict.iter() {
                 let key: String = k.extract()?;
                 let (name, cdesc, cbit) = child(&members, &key)?;

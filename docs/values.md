@@ -155,6 +155,7 @@ unknown name raises `KeyError`.
 | scalar array | anything `numpy.asarray(x, dtype).ravel()` accepts, including a bare scalar (a one-element array) |
 | string array | an iterable of `str`, or one `str` (a one-element array) |
 | structure | a `dict` of fields, or a `Value`, of which the marked fields are taken and the others left alone |
+| `enum_t` structure | also its index, or the label of one of the choices it holds. Text that is neither a label nor a number raises `ValueError` |
 | structure array | a list of dicts or `Value`s, with `None` for a null element |
 | union | `(member_name, value)` selects that member; a bare value picks the first member that accepts its Python type (string for `str`, bool for `bool`, any numeric for `int`, float or double for `float`, an array member for an array, a structure member for a `dict`); `None` unselects. No match raises `ValueError`. A `dict`, or `(member_name, value)`, for the member already selected leaves that member's other fields alone |
 | variant | any scalar, string, array or dict; the stored type is inferred from the Python type (`int` becomes long, `float` double) |

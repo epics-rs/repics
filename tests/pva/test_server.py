@@ -399,6 +399,8 @@ _CHOICES = {"value": {"index": 0, "choices": ["Off", "On"]}}
 
 @pytest.mark.parametrize("nt, initial, put, member, stored", [
     (NTEnum(), _CHOICES, {"value.index": 1}, "value.index", 1),
+    (NTEnum(), _CHOICES, {"value": 1}, "value.index", 1),
+    (NTEnum(), _CHOICES, {"value": "On"}, "value.index", 1),
     (NTEnum(), _CHOICES, {"alarm": {"severity": 2}}, "alarm.severity", 2),
     (NTTable([("x", "d")]), [{"x": 1.0}], {"value": {"x": [2.0, 3.0]}}, "value.x", [2.0, 3.0]),
     (NTTable([("x", "d")]), [{"x": 1.0}], {"descriptor": "scan"}, "descriptor", "scan"),
