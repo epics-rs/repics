@@ -442,6 +442,36 @@ impl Root {
             .any(|p| self.desc.bit_for_path(p).is_some_and(|b| self.marks.get(b)))
     }
 
+    /// Each marked leaf (structure marks expanded) by the names that lead to
+    /// it, never joined: a name may hold a dot.
+    pub fn marked_leaves(&self) -> Vec<(Vec<&str>, &PvField)> {
+        fn walk<'r>(
+            (desc, field, bit): (&'r FieldDesc, &'r PvField, usize),
+            (marks, above): (&BitSet, bool),
+            names: &mut Vec<&'r str>,
+            out: &mut Vec<(Vec<&'r str>, &'r PvField)>,
+        ) {
+            let marked = above || marks.get(bit);
+            match (desc, field) {
+                (FieldDesc::Structure { .. }, PvField::Structure(s)) => {
+                    for (name, d, b) in children(desc, bit) {
+                        if let Some(f) = s.get_field(name) {
+                            names.push(name);
+                            walk((d, f, b), (marks, marked), names, out);
+                            names.pop();
+                        }
+                    }
+                }
+                _ if marked => out.push((names.clone(), field)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        let root = (&*self.desc, &*self.field, 0);
+        walk(root, (&self.marks, false), &mut Vec::new(), &mut out);
+        out
+    }
+
     fn mark_span(&mut self, path: &str, val: bool) -> bool {
         let Some(sub) = desc_at(&self.desc, path) else {
             return false;
@@ -521,27 +551,17 @@ impl Value {
         Ok(f(&self.lock()))
     }
 
-    /// Marked leaf paths (structure marks expanded) with their fields.
-    pub fn marked_leaves(&self) -> PyResult<Vec<(String, PvField)>> {
-        let (desc, field, marks) = self.snapshot()?;
-        let mut paths = Vec::new();
-        collect_marked(&desc, 0, "", &marks, false, true, &mut paths);
-        Ok(paths
-            .into_iter()
-            .filter_map(|p| field_at(&field, &p).map(|f| (p, f.clone())))
-            .collect())
-    }
-
-    /// [`Self::snapshot`] with every member that is not marked at its default.
+    /// The whole root with every member that is not marked at its default.
     pub fn marked_alone(&self) -> PyResult<(Arc<FieldDesc>, PvField, BitSet)> {
-        let (desc, _, marks) = self.snapshot()?;
-        let mut field = default_value_for(&desc);
-        for (path, leaf) in self.marked_leaves()? {
-            if let Some(f) = field_at_mut(&mut field, &path) {
-                *f = leaf;
+        self.with_root(|g| {
+            let mut field = default_value_for(&g.desc);
+            for (names, leaf) in g.marked_leaves() {
+                if let Some(f) = member_mut(&mut field, names) {
+                    *f = leaf.clone();
+                }
             }
-        }
-        Ok((desc, field, marks))
+            (g.desc.clone(), field, g.marks.clone())
+        })
     }
 
     /// Convert `obj` for the field at `path`, then store what it changes.

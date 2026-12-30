@@ -9,7 +9,8 @@ import time
 import numpy as np
 import pytest
 
-from repics.pva import Value
+from repics.pva import Context as RepicsContext
+from repics.pva import PvaError, Type, Value
 from repics.pva.nt import NTEnum, NTNDArray, NTScalar, NTTable
 from repics.pva.server import Handler, Server, SharedPV, StaticProvider
 
@@ -364,3 +365,14 @@ def test_a_pv_opens_with_the_marked_members_alone():
         got = C.get(P + "opened")
     assert (got.value, got.display.description, got.display.units) == (0.0, "", "um")
     assert V.display.description == "old"
+
+
+def test_a_member_whose_name_holds_a_dot_is_served_and_not_dropped_from_a_put():
+    T = Type([("value", ("S", None, [("det.x", "ad"), ("y", "ad")]))])
+    pv = SharedPV()
+    pv.open(Value(T, {"value": {"det.x": [1.0], "y": [2.0]}}))
+    with Server(providers=[{P + "dotted": pv}], isolate=True) as S, \
+            RepicsContext("pva", conf=S.conf(), useenv=False, nt=False) as C:
+        assert C.get(P + "dotted").value.todict()["det.x"].tolist() == [1.0]
+        with pytest.raises(PvaError, match="nothing to put"):
+            C.put(P + "dotted", {"value": {"det.x": [3.0]}})

@@ -617,10 +617,21 @@ fn join_error(e: tokio::task::JoinError) -> PyErr {
     PvaError::new_err(format!("task failed: {e}"))
 }
 
+/// epics-rs takes a leaf by its path, so one whose name holds a dot stays
+/// behind; a put of such leaves alone is refused.
 fn put_leaves(value: &Value) -> PyResult<Vec<(String, PutLeaf)>> {
-    Ok(value
-        .marked_leaves()?
-        .into_iter()
-        .map(|(p, f)| (p, PutLeaf::Typed(f)))
-        .collect())
+    value.with_root(|g| {
+        let marked = g.marked_leaves();
+        let leaves: Vec<_> = marked
+            .iter()
+            .filter(|(names, _)| !names.iter().any(|n| n.contains('.')))
+            .map(|(names, f)| (names.join("."), PutLeaf::Typed((*f).clone())))
+            .collect();
+        match marked.first() {
+            Some((names, _)) if leaves.is_empty() => Err(PvaError::new_err(format!(
+                "nothing to put: the name of {names:?} holds a dot"
+            ))),
+            _ => Ok(leaves),
+        }
+    })?
 }
