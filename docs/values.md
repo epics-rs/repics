@@ -133,11 +133,11 @@ dicts for sub-structures), another `Value` of a compatible type, or
 | union | the selected member's value, `None` when nothing is selected |
 | variant | the stored value, `None` when empty |
 | `get(key, default=None)` | like `dict.get` |
-| `has(key)`, `in`, `keys()`, `items()`, `iter()`, `len()` | the members of this view |
+| `has(key)`, `in`, `keys()`, `items(key=None)`, `iter()`, `len()` | the members of this view; `items` also those of member `key` |
 | `getID()` | the structure id |
 | `type(field=None)` | the `Type` of this view, or the spec of member `field` |
-| `todict(fields=None)` | a `dict`; nested structures become dicts |
-| `tolist()` | a list of `(name, value)` pairs; nested structures become lists |
+| `todict(name=None, wrapper=None, fields=None)` | a `dict` of this view, or of member `name`; nested structures become dicts, also those in arrays, unions and variants. `wrapper` is called with each structure's list of `(name, value)` pairs in place of `dict`. `fields`, or a list in place of `name`, are the members to take |
+| `tolist(name=None)` | a list of `(name, value)` pairs of this view, or of member `name`; nested structures become such lists, also those in arrays, unions and variants |
 | `tostr()`, `str()` | the pvData-style text rendering |
 | `repr()` | `Value("id", <rendering>)` |
 
@@ -154,10 +154,31 @@ unknown name raises `KeyError`.
 | boolean | `bool` |
 | scalar array | anything `numpy.asarray(x, dtype).ravel()` accepts, including a bare scalar (a one-element array) |
 | string array | an iterable of `str`, or one `str` (a one-element array) |
-| structure | a `dict` of fields, or a `Value` |
+| structure | a `dict` of fields, or a `Value`, of which the marked fields are taken and the others left alone |
+| `enum_t` structure | also its index, or the label of one of the choices it holds. Text that is neither a label nor a number raises `ValueError` |
 | structure array | a list of dicts or `Value`s, with `None` for a null element |
-| union | `(member_name, value)` selects that member; a bare value picks the first member that accepts its Python type (string for `str`, bool for `bool`, any numeric for `int`, float or double for `float`, an array member for an array, a structure member for a `dict`); `None` unselects. No match raises `ValueError` |
+| union | `(member_name, value)` selects that member; a bare value picks the first member that accepts its Python type (string for `str`, bool for `bool`, any numeric for `int`, float or double for `float`, an array member for an array, a structure member for a `dict`); `None` unselects. No match raises `ValueError`. A `dict`, or `(member_name, value)`, for the member already selected leaves that member's other fields alone |
 | variant | any scalar, string, array or dict; the stored type is inferred from the Python type (`int` becomes long, `float` double) |
+
+`bytes` are taken as the `str` they decode to as UTF-8. For a string array
+`b""` is no element, where `""` is one.
+
+A `Value` gives only its marked fields wherever a structure is expected: as
+the initial value of `Value(T, V)`, as a field, in a dict, in a list, as a
+union's structure. In a structure built for it (an element, a union's
+member) the others hold their type's default. A variant alone takes the
+`Value` whole. An array, a union and a variant are stored and sent whole,
+so a structure read from one counts as marked in every field, and so does
+an RPC's reply.
+
+A monitor update marks what changed, so `{"alarm": u["alarm"]}` carries no
+severity if the alarm did not change in `u`. To pass a structure on whole,
+give `u["alarm"].todict()`, or call `u.mark()` before.
+
+A structure of a `Value`, and what a union or a variant holds in one, have a
+type. Copied into a union they go into the member of that type, or else into
+one that holds every value of it: an `i` into an `l` or a `d`, not into a `b`.
+Without such a member it is a `ValueError`; `(member_name, value)` converts.
 
 `select(field, selector=None)` selects union member `selector` of `field`
 (or unselects with `None`) without assigning a value.
@@ -177,6 +198,10 @@ one leaf does not undo the structure mark. Marking the root (a bare
 `mark()`) sets the root's own bit, whose path is the empty string, so
 `changedSet()` is then empty while `changed()` is `True` and
 `changedSet(expand=True)` lists every leaf.
+
+What was received or read from an array, a union or a variant has its leaves
+marked and no structure, so `changedSet()` lists them and `unmark()` takes
+one out.
 
 ```python
 import numpy as np

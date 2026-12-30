@@ -434,24 +434,35 @@ class NTTable(NTBase):
         return _finish(out, V)
 
     def assign(self, V: Value, py: Any) -> None:
-        V["value"] = self.wrap(py)["value"].todict()
+        if self.labels or isinstance(py, Value):
+            V["value"] = self.wrap(py)["value"].todict()
+            return
+        # a Context's own helper names no columns: the table's are meant
+        cols: dict[str, list] = {L: [] for L in V["value"]}
+        for row in py:
+            for L in row:
+                if L not in cols:
+                    raise KeyError(f"the table has no column {L!r}")
+                cols[L].append(row[L])
+        V["value"] = cols
 
 
 class NTNDArray(NTBase):
     """``epics:nt/NTNDArray:1.0``: an N-dimensional array with attributes."""
 
-    _code2u = {
-        "?": "booleanValue",
-        "b": "byteValue",
-        "h": "shortValue",
-        "i": "intValue",
-        "l": "longValue",
-        "B": "ubyteValue",
-        "H": "ushortValue",
-        "I": "uintValue",
-        "L": "ulongValue",
-        "f": "floatValue",
-        "d": "doubleValue",
+    # by size: numpy's letter for a type is of another size on another system
+    _dtype2u = {
+        "b1": "booleanValue",
+        "i1": "byteValue",
+        "i2": "shortValue",
+        "i4": "intValue",
+        "i8": "longValue",
+        "u1": "ubyteValue",
+        "u2": "ushortValue",
+        "u4": "uintValue",
+        "u8": "ulongValue",
+        "f4": "floatValue",
+        "f8": "doubleValue",
     }
 
     _default_type = Type(
@@ -550,7 +561,7 @@ class NTNDArray(NTBase):
         V = Value(
             self.type,
             {
-                "value": (self._code2u[value.dtype.char], value.ravel()),
+                "value": (self._dtype2u[f"{value.dtype.kind}{value.dtype.itemsize}"], value.ravel()),
                 "compressedSize": size,
                 "uncompressedSize": size,
                 "uniqueId": 0,
@@ -587,17 +598,20 @@ class NTNDArray(NTBase):
         return _finish(out, V)
 
     def assign(self, V: Value, py: Any) -> None:
-        for k, v in self.wrap(py).todict().items():
-            V[k] = v
+        W = self.wrap(py)
+        if "codec" in V:  # an array is not compressed, whatever the PV held
+            V["codec"] = {"name": "", "parameters": None}
+        for k in W.changedSet():
+            V[k] = W[k]
 
 
 def translateNDAttribute(name: str, value: Any) -> dict:
     if isinstance(value, Value) and "value" in value:
         out = {"name": name, "value": value["value"]}
         if "alarm" in value:
-            out["alarm"] = value["alarm"]
+            out["alarm"] = value["alarm"].todict()
         if "timeStamp" in value:
-            out["timeStamp"] = value["timeStamp"]
+            out["timeStamp"] = value["timeStamp"].todict()
         return out
     return {"name": name, "value": value}
 

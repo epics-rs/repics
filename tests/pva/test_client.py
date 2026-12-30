@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import pickle
 import threading
 import time
 
 import numpy as np
 import pytest
 
-from repics import PvaRemoteError, PvaTimeout
-from repics.pva import Context, Disconnected, Value
+from repics import CaError, PvaDisconnected, PvaError, PvaRemoteError, PvaTimeout
+from repics.pva import Cancelled, Context, Disconnected, Finished, Type, Value
+from repics.pva.asyncio import Context as AsyncContext
 from repics.pva.nt import NTURI
 
 IMAGE_SHAPE = (1000, 1000)
@@ -34,6 +37,10 @@ def _wait(pred, timeout=5.0):
             return True
         time.sleep(0.01)
     return False
+
+
+def test_the_context_names_its_provider(ctxt):
+    assert ctxt.name == AsyncContext.name == "pva"
 
 
 def test_get_scalar_metadata(ctxt):
@@ -172,6 +179,27 @@ def test_put_value_marks_only(ctxt):
     ctxt.put(name("integer"), 7)
 
 
+def test_put_a_member_value_sends_what_is_marked_in_it(ctxt):
+    V = Value(ctxt.get(name("scalar")).raw.type())
+    V["alarm.status"] = 5
+    try:
+        ctxt.put(name("scalar"), {"value": 2.5, "alarm": V.alarm})
+        v = ctxt.get(name("scalar"))
+        assert (v, v.raw.alarm.todict()) == (2.5, {"severity": 1, "status": 5, "message": "HIGH"})
+    finally:
+        ctxt.put(name("scalar"), {"value": 1.5, "alarm": {"status": 3}})
+
+
+@pytest.mark.parametrize("nothing", [{}, "unmarked"])
+def test_a_put_with_nothing_marked_reaches_the_handler(ctxt, p4p_pvs, nothing):
+    _, pvs, _ = p4p_pvs
+    if nothing == "unmarked":
+        nothing = Value(ctxt.get(name("counted")).raw.type())
+    before = pvs["counted"].current().raw.value
+    ctxt.put(name("counted"), nothing, process=True)
+    assert ctxt.get(name("counted")) == before + 1
+
+
 def test_put_rejected_by_handler(ctxt):
     with pytest.raises(PvaRemoteError, match="too big"):
         ctxt.put(name("scalar"), 1000.0)
@@ -294,6 +322,37 @@ def test_rpc_answered_without_a_value(p4p_conf, policy):
 
 def test_rpc_without_an_argument(ctxt):
     assert ctxt.rpc(name("echo"), None).todict() == {}
+
+
+def test_an_rpc_reply_counts_as_marked(ctxt):
+    spec = [("a", "i"), ("s", ("S", None, [("b", "i")]))]
+    reply = ctxt.rpc(name("echo"), Value(Type(spec), {"a": 1}))
+    assert reply.changedSet() == {"a", "s.b"}
+    assert Value(Type([("r", ("S", None, spec))]), {"r": reply}).todict() == {"r": {"a": 1, "s": {"b": 0}}}
+    reply.unmark("s")
+    assert reply.changedSet() == {"a"}
+
+
+def test_a_refusal_is_the_servers_text_alone(ctxt):
+    with pytest.raises(PvaRemoteError) as rpc:
+        ctxt.rpc(name("refusing"), None)
+    with pytest.raises(PvaRemoteError) as put:
+        ctxt.put(name("refusing"), 1)
+    assert str(rpc.value) == str(put.value) == "not while it moves"
+
+
+def test_the_errors_are_the_builtins_p4p_raises(ctxt):
+    with pytest.raises(TimeoutError, match="timed out after 0.2 s"):
+        ctxt.rpc(name("nobody-serves-this"), None, timeout=0.2)
+    with pytest.raises(RuntimeError, match="not while it moves"):
+        ctxt.rpc(name("refusing"), None)
+    assert issubclass(PvaTimeout, asyncio.TimeoutError)
+    assert issubclass(PvaDisconnected, RuntimeError)
+    assert issubclass(Finished, Disconnected) and issubclass(Cancelled, RuntimeError)
+    for cls in (PvaTimeout, PvaDisconnected, PvaRemoteError):
+        assert issubclass(cls, PvaError) and not issubclass(cls, CaError)
+        e = pickle.loads(pickle.dumps(cls("why")))
+        assert (type(e), repr(e)) == (cls, f"{cls.__name__}('why')")
 
 
 def test_monitor(ctxt, p4p_pvs):

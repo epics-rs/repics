@@ -100,6 +100,7 @@ it in 4 runs.
 | `from p4p.server import Server, StaticProvider` | `from repics.pva.server import Server, StaticProvider` |
 | `from p4p.server.thread import SharedPV` | `from repics.pva.server import SharedPV` |
 | `from p4p.server.asyncio import SharedPV` | `from repics.pva.server.asyncio import SharedPV` |
+| `from p4p.client.asyncio import RemoteError, timesout` | `from repics.pva.asyncio import RemoteError, timesout`; what the decorated coroutine returns is returned |
 | `from p4p.client.thread import Disconnected, RemoteError, TimeoutError` | `from repics.pva import Disconnected, RemoteError, TimeoutError` (aliases of `PvaDisconnected`, `PvaRemoteError`, `PvaTimeout`) |
 | `Context('pva', conf=..., useenv=..., nt=..., unwrap=...)` | the same arguments; `provider` must be `'pva'` |
 | `Context.get/put/rpc/info/connect/monitor` | the same signatures (see [pva-client.md](pva-client.md)); `put` also takes `connect_timeout`, which bounds opening the put before the value is sent |

@@ -16,7 +16,6 @@ use epics_pva_rs::client_native::{PvaClient, PvaClientBuilder};
 use epics_pva_rs::config::parse_endpoints_with_port;
 use epics_pva_rs::proto::BitSet;
 use epics_pva_rs::pv_request::PvRequestExpr;
-use epics_pva_rs::pvdata::encode::marked_changed_bitset;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, ScalarValue};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -42,21 +41,9 @@ pub(super) fn parse_request(request: Option<&str>) -> PyResult<Option<PvRequestE
     }
 }
 
-fn marks_for(desc: &FieldDesc, marked: Option<&[String]>) -> BitSet {
-    match marked {
-        None => {
-            let mut all = BitSet::new();
-            for b in 0..desc.total_bits() {
-                all.set(b);
-            }
-            all
-        }
-        Some(paths) => marked_changed_bitset(desc, paths),
-    }
-}
-
 fn read_to_value(read: MarkedRead) -> Value {
-    let marks = marks_for(&read.desc, read.marked_paths().as_deref());
+    let whole = || BitSet::all_set(read.desc.total_bits());
+    let marks = read.marked.unwrap_or_else(whole);
     Value::from_parts(read.desc, read.value, marks)
 }
 
@@ -278,9 +265,10 @@ impl PvaContext {
                 }
             }
             .map_err(map_pva)?;
-            Ok(reply
-                .into_value()
-                .map(|(d, v)| Value::from_parts(Arc::new(d), v, BitSet::new())))
+            Ok(reply.into_value().map(|(d, v)| {
+                let marks = BitSet::all_set(d.total_bits());
+                Value::from_parts(Arc::new(d), v, marks)
+            }))
         })
         .await
     }
@@ -616,15 +604,21 @@ fn join_error(e: tokio::task::JoinError) -> PyErr {
     PvaError::new_err(format!("task failed: {e}"))
 }
 
+/// epics-rs takes a leaf by its path, so one whose name holds a dot stays
+/// behind; a put of such leaves alone is refused.
 fn put_leaves(value: &Value) -> PyResult<Vec<(String, PutLeaf)>> {
-    let leaves = value.marked_leaves()?;
-    if leaves.is_empty() {
-        return Err(PvaError::new_err(
-            "nothing to put: no field of the Value is marked changed",
-        ));
-    }
-    Ok(leaves
-        .into_iter()
-        .map(|(p, f)| (p, PutLeaf::Typed(f)))
-        .collect())
+    value.with_root(|g| {
+        let marked = g.marked_leaves();
+        let leaves: Vec<_> = marked
+            .iter()
+            .filter(|(names, _)| !names.iter().any(|n| n.contains('.')))
+            .map(|(names, f)| (names.join("."), PutLeaf::Typed((*f).clone())))
+            .collect();
+        match marked.first() {
+            Some((names, _)) if leaves.is_empty() => Err(PvaError::new_err(format!(
+                "nothing to put: the name of {names:?} holds a dot"
+            ))),
+            _ => Ok(leaves),
+        }
+    })?
 }

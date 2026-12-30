@@ -42,6 +42,15 @@ class _Handler:
         op.done(NTScalar("d").wrap(float(q.a) + float(q.b)))
 
 
+class _Counting:
+    """Put handler that counts the puts which mark nothing."""
+
+    def put(self, pv, op):
+        if not op.value().raw.changedSet():
+            pv.post(pv.current().raw.value + 1)
+        op.done()
+
+
 class _Command:
     """RPC handler that acts and answers without a value."""
 
@@ -61,6 +70,15 @@ class _Slow:
 
     def rpc(self, pv, op):
         threading.Timer(5.5, op.done).start()
+
+
+class _Refusing:
+    """Handler that raises, which refuses the operation with that text."""
+
+    def put(self, pv, op):
+        raise RuntimeError("not while it moves")
+
+    rpc = put
 
 
 @pytest.fixture(scope="session")
@@ -92,9 +110,11 @@ def p4p_pvs():
         "enum": enum,
         "table": table,
         "ndarray": ndarray,
+        "counted": SharedPV(handler=_Counting(), nt=NTScalar("i"), initial=0),
         "command": SharedPV(handler=_Command(), nt=NTScalar("i"), initial=0),
         "echo": SharedPV(handler=_Echo(), nt=NTScalar("i"), initial=0),
         "slow": SharedPV(handler=_Slow(), nt=NTScalar("i"), initial=0),
+        "refusing": SharedPV(handler=_Refusing(), nt=NTScalar("i"), initial=0),
     }
     provider = StaticProvider("repics-test")
     for name, pv in pvs.items():

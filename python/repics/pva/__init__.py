@@ -95,6 +95,8 @@ class Context:
     ``repics.pva.nt.buildNT``); ``unwrap=False`` returns bare ``Value``.
     """
 
+    name = "pva"
+
     def __init__(
         self,
         provider: str = "pva",
@@ -163,7 +165,8 @@ class Context:
         """Write ``values`` to ``name`` (or each pair of two lists).
 
         ``values`` may be a ``Value`` (its marked fields are sent), a dict of
-        fields, or a bare value for the ``value`` field. With ``get=True``
+        fields, a function that fills the ``Value`` it is given, or a bare
+        value for the ``value`` field. With ``get=True``
         the current value is read on the put's own operation first so NT
         helpers can see it (an NTEnum label resolves against the live
         choices); with ``get=False`` the value is built from the type the

@@ -63,6 +63,7 @@ In the asyncio flavour every method except `monitor` is a coroutine; list
 forms run concurrently. Its `rpc` has `timeout=None` as the default: it
 waits until the command has answered, also for a name that never
 resolves.
+`Context.name` is the provider, `"pva"`.
 
 A name that never resolves raises `PvaTimeout` when the deadline passes.
 A server-side failure raises `PvaRemoteError`. A channel lost while an
@@ -77,7 +78,11 @@ aliases `TimeoutError`, `RemoteError` and `Disconnected` for those.
 | --- | --- |
 | a `Value` | its marked fields, as they are |
 | a dict | the current value is read on the put operation itself (`get=True`) or built from the type that operation reports (`get=False`), unmarked, then each `field: value` pair is assigned and marked. Dotted keys reach nested fields |
+| a function | as the dict case, but the function is called with that value and assigns the fields itself |
 | anything else | as the dict case, assigned through the NT helper for the structure id; for the default helpers that means the `value` field, and an `NTEnum` accepts a choice label |
+
+A put with nothing marked, `{}` for one, is sent and changes no field; the
+server's handler runs, or the record processes, as after any put.
 
 `name` may be a list, in which case `values` must be a list of the same
 length (else `ValueError`).
@@ -215,8 +220,8 @@ Type(structure epics:nt/NTScalar:1.0
 )
 put from True account stevek value 2.5
 2.5 2.5
-RemoteError: remote error: Error: Put not supported
-remote error: Error: Put not supported
+RemoteError: Put not supported
+Put not supported
 [2.5 <name='demo:pva:x', severity=0, status=0>, 0 <name='demo:pva:ro', severity=0, status=0>]
 2.5 <name='demo:pva:x', severity=0, status=0> 0
 Value("", struct {

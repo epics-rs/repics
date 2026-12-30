@@ -14,6 +14,7 @@ import pytest
 
 from repics import _repics
 from repics.pva import Disconnected, PvaError, PvaRemoteError, PvaTimeout, Value
+from repics.pva import asyncio as pva_asyncio
 from repics.pva.asyncio import Context
 from repics.pva.nt import NTScalar, NTURI
 from repics.pva.server import Server, StaticProvider
@@ -26,6 +27,28 @@ from p4p.client.thread import RemoteError as P4PRemoteError  # noqa: E402
 from p4p.nt import NTURI as P4PNTURI  # noqa: E402
 
 P = "repics-aio-test:"
+
+
+def test_the_module_has_the_names_p4p_exports():
+    p4p_asyncio = pytest.importorskip("p4p.client.asyncio")
+    names = [*p4p_asyncio.__all__, "Disconnected", "Finished", "Cancelled"]
+    assert [n for n in names if not hasattr(pva_asyncio, n)] == []
+    # what a star import brings
+    assert set(pva_asyncio.__all__) == {*p4p_asyncio.__all__, "Subscription"}
+    # timesout raises the builtin: a name of ours would hide it from except
+    assert not hasattr(pva_asyncio, "TimeoutError")
+
+
+def test_timesout_bounds_the_whole_call_and_returns_its_value():
+    @pva_asyncio.timesout(0.05)
+    async def wait(seconds):
+        await asyncio.sleep(seconds)
+        return "done"
+
+    assert asyncio.run(wait(0)) == "done"
+    assert asyncio.run(wait(0.2, timeout=None)) == "done"
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(wait(5))
 
 
 async def _until(pred, timeout=5.0):

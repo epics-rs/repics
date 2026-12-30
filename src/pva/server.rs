@@ -19,7 +19,7 @@
 //! and a slow client holds back nothing but its own ring.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
@@ -57,14 +57,6 @@ fn no_creds() -> Arc<ClientCredentials> {
         authority: String::new(),
         roles: Vec::new(),
     })
-}
-
-fn all_marks(desc: &FieldDesc) -> BitSet {
-    let mut all = BitSet::new();
-    for b in 0..desc.total_bits() {
-        all.set(b);
-    }
-    all
 }
 
 // ---------------------------------------------------------------------------
@@ -135,6 +127,11 @@ impl ServerOperation {
         self.creds.account.as_str_lossy()
     }
 
+    /// The groups the server's host knows the account to be in.
+    fn roles(&self) -> HashSet<Cow<'_, str>> {
+        self.creds.roles.iter().map(|r| r.as_str_lossy()).collect()
+    }
+
     /// The authentication method (`"anonymous"`, `"ca"`, `"x509"`, ...).
     fn method(&self) -> &str {
         &self.creds.method
@@ -151,7 +148,7 @@ impl ServerOperation {
     fn pv_request(&self) -> Option<Value> {
         let req = self.pv_request.as_ref()?;
         let desc = Arc::new(req.descriptor());
-        let marks = all_marks(&desc);
+        let marks = BitSet::all_set(desc.total_bits());
         Some(Value::from_parts(desc, PvField::clone(req), marks))
     }
 
@@ -524,7 +521,7 @@ impl ChannelSource for PySource {
                 return Err(OpError::failed("SharedPV not open"));
             };
             let desc = Arc::new(desc);
-            let marks = all_marks(&desc);
+            let marks = BitSet::all_set(desc.total_bits());
             let op = ServerOperation {
                 kind: OpKind::Put,
                 name,
@@ -639,7 +636,7 @@ impl ChannelSource for PySource {
                 return Err(OpError::failed(format!("no such PV: {name}")));
             };
             let desc = Arc::new(request_desc);
-            let marks = all_marks(&desc);
+            let marks = BitSet::all_set(desc.total_bits());
             let op = ServerOperation {
                 kind: OpKind::Rpc,
                 name,
@@ -677,7 +674,7 @@ impl ChannelSource for PySource {
                 return Err(OpError::failed(RPC_NOT_IMPLEMENTED));
             };
             let desc = Arc::new(request_desc);
-            let marks = all_marks(&desc);
+            let marks = BitSet::all_set(desc.total_bits());
             let op = ServerOperation {
                 kind: OpKind::Rpc,
                 name: checked.pv_name().to_string(),
@@ -790,7 +787,7 @@ impl PvaSharedPV {
 
     /// Declare the type and initial value; clients may connect afterwards.
     fn open(&self, value: &Value) -> PyResult<()> {
-        let (desc, field, marks) = value.snapshot()?;
+        let (desc, field, marks) = value.marked_alone()?;
         self.entry.get()?.open(desc, field, marks)
     }
 

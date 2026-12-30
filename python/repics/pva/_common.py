@@ -18,11 +18,11 @@ RemoteError = PvaRemoteError
 TimeoutError = PvaTimeout  # noqa: A001 - p4p spells it this way
 
 
-class Finished(PvaError):
+class Finished(Disconnected):
     """The server ended the subscription."""
 
 
-class Cancelled(PvaError):
+class Cancelled(PvaError, RuntimeError):
     """The operation was cancelled locally."""
 
 
@@ -110,7 +110,13 @@ class Wrapping:
         if isinstance(values, Value):
             return values
         V.unmark()
-        self.unwrapper.assign(V, values)
+        if callable(values):
+            values(V)
+        elif isinstance(values, dict):
+            for k, v in values.items():
+                V[k] = v
+        else:
+            self.unwrapper.assign(V, values)
         return V
 
 

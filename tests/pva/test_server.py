@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 
 import numpy as np
 import pytest
 
-from repics.pva import Value
+from repics.pva import Context as RepicsContext
+from repics.pva import PvaError, Type, Value
 from repics.pva.nt import NTEnum, NTNDArray, NTScalar, NTTable
 from repics.pva.server import Handler, Server, SharedPV, StaticProvider
 
@@ -16,6 +18,10 @@ p4p = pytest.importorskip("p4p")
 
 from p4p.client.thread import Context, RemoteError  # noqa: E402
 from p4p.nt import NTURI  # noqa: E402
+from p4p.nt import NTScalar as P4PNTScalar  # noqa: E402
+from p4p.server import Server as P4PServer  # noqa: E402
+from p4p.server import StaticProvider as P4PStaticProvider  # noqa: E402
+from p4p.server.thread import SharedPV as P4PSharedPV  # noqa: E402
 
 P = "repics-srv-test:"
 
@@ -144,6 +150,26 @@ def test_put_handler_sees_merged_value(client, served):
     assert client.get(P + "scalar").raw.display.description == "hi"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="no account database is read there")
+def test_the_roles_are_those_p4p_sees():
+    seen = []
+
+    class Asking:
+        def put(self, pv, op):
+            seen.append(op.roles())
+            op.done()
+
+    def serve(server, shared_pv, provider, nt):
+        provider.add(P + "roles", shared_pv(handler=Asking(), nt=nt("i"), initial=0))
+        with server(providers=[provider], isolate=True) as S:
+            with Context("pva", conf=S.conf(), useenv=False) as C:
+                C.put(P + "roles", 1)
+
+    serve(Server, SharedPV, StaticProvider("ours"), NTScalar)
+    serve(P4PServer, P4PSharedPV, P4PStaticProvider("theirs"), P4PNTScalar)
+    assert seen[0] == seen[1] != set()
+
+
 def test_rpc(client):
     arg = NTURI([("a", "d"), ("b", "d")]).wrap(P + "scalar", kws={"a": 2.0, "b": 4.0})
     assert client.rpc(P + "scalar", arg) == 8.0
@@ -170,6 +196,19 @@ def test_monitor_carries_marks(client, served):
         pvs["scalar"].post(V)
         assert _wait(lambda: len(got) >= 4)
         assert got[3] == (8.0, {"display.description"})
+
+
+def test_post_a_member_value_sends_what_is_marked_in_it(client, served):
+    _, _, pvs = served
+    T = pvs["scalar"].current().raw.type()
+    V = Value(T, {"display": {"units": "um"}})
+    got = []
+    with client.monitor(P + "scalar", lambda v: got.append((set(v.raw.changedSet()), v.raw.display.description))):
+        assert _wait(lambda: len(got) >= 1)
+        pvs["scalar"].post(Value(T, {"display": {"description": "kept"}}))
+        pvs["scalar"].post(Value(T, {"display": V.display}))
+        assert _wait(lambda: got[-1][0] == {"display.units"})
+    assert got[-1][1] == "kept"
 
 
 def test_connect_hooks():
@@ -310,3 +349,86 @@ def test_current_keeps_the_marks_and_an_unmarked_post_is_a_noop():
     pv.close()
     pv.open(V)
     assert set(pv.current().raw.changedSet()) == {"display.description"}
+
+
+def test_a_pv_opens_with_the_marked_members_alone():
+    nt = NTScalar("d", display=True)
+    V = nt.wrap(1.0)
+    V.display.description = "old"
+    V.display.units = "mm"
+    V.unmark()
+    V.display.units = "um"
+    pv = SharedPV()
+    pv.open(V)
+    with Server(providers=[{P + "opened": pv}], isolate=True) as S, \
+            Context("pva", conf=S.conf(), useenv=False, nt=False) as C:
+        got = C.get(P + "opened")
+    assert (got.value, got.display.description, got.display.units) == (0.0, "", "um")
+    assert V.display.description == "old"
+
+
+def test_a_member_whose_name_holds_a_dot_is_served_and_not_dropped_from_a_put():
+    T = Type([("value", ("S", None, [("det.x", "ad"), ("y", "ad")]))])
+    pv = SharedPV()
+    pv.open(Value(T, {"value": {"det.x": [1.0], "y": [2.0]}}))
+    with Server(providers=[{P + "dotted": pv}], isolate=True) as S, \
+            RepicsContext("pva", conf=S.conf(), useenv=False, nt=False) as C:
+        assert C.get(P + "dotted").value.todict()["det.x"].tolist() == [1.0]
+        with pytest.raises(PvaError, match="nothing to put"):
+            C.put(P + "dotted", {"value": {"det.x": [3.0]}})
+
+
+class _Storing(Handler):
+    def put(self, pv, op):
+        pv.post(op.value().raw)
+        op.done()
+
+
+def test_rows_are_put_to_a_table_by_its_columns():
+    pv = SharedPV(nt=NTTable([("name", "s"), ("x", "d")]), initial=[{"name": "a", "x": 1.0}], handler=_Storing())
+    with Server(providers=[{P + "rows": pv}], isolate=True) as S, RepicsContext("pva", conf=S.conf(), useenv=False) as C:
+        for rows in ([{"name": "b", "x": 2.0}, {"name": "c", "x": 3.0}], []):
+            C.put(P + "rows", rows)
+            assert [dict(r) for r in C.get(P + "rows")] == rows
+        with pytest.raises(KeyError, match="no column 'y'"):
+            C.put(P + "rows", [{"y": 1.0}])
+
+
+_CHOICES = {"value": {"index": 0, "choices": ["Off", "On"]}}
+
+
+@pytest.mark.parametrize("nt, initial, put, member, stored", [
+    (NTEnum(), _CHOICES, {"value.index": 1}, "value.index", 1),
+    (NTEnum(), _CHOICES, {"value": 1}, "value.index", 1),
+    (NTEnum(), _CHOICES, {"value": "On"}, "value.index", 1),
+    (NTEnum(), _CHOICES, {"alarm": {"severity": 2}}, "alarm.severity", 2),
+    (NTTable([("x", "d")]), [{"x": 1.0}], {"value": {"x": [2.0, 3.0]}}, "value.x", [2.0, 3.0]),
+    (NTTable([("x", "d")]), [{"x": 1.0}], {"descriptor": "scan"}, "descriptor", "scan"),
+    (NTNDArray(), np.zeros((2, 2)), {"uniqueId": 5}, "uniqueId", 5),
+])
+def test_fields_are_put_by_name_whatever_the_pv_is(nt, initial, put, member, stored):
+    def fill(V):
+        for k, v in put.items():
+            V[k] = v
+
+    for values in (put, fill):
+        pv = SharedPV(handler=_Storing(), nt=nt, initial=initial)
+        with Server(providers=[{P + "fields": pv}], isolate=True) as S, \
+                RepicsContext("pva", conf=S.conf(), useenv=False) as C:
+            C.put(P + "fields", values)
+        assert np.array_equal(pv.current().raw[member], stored)
+
+
+@pytest.mark.parametrize("code", "?bBhHiIlLqQfd")
+def test_an_image_put_leaves_the_alarm_and_the_time_alone(code):
+    nt = NTNDArray()
+    held = nt.wrap(np.zeros((2, 2)), timestamp=17.0, severity=2)
+    held.codec = {"name": "lz4", "parameters": 5}
+    pv = SharedPV(handler=_Storing(), nt=nt, initial=held)
+    image = np.arange(6).reshape(2, 3).astype(code)
+    with Server(providers=[{P + "image": pv}], isolate=True) as S, RepicsContext("pva", conf=S.conf(), useenv=False) as C:
+        C.put(P + "image", image)
+        got = C.get(P + "image")
+    assert (got.dtype, got.tolist(), got.attrib) == (image.dtype, image.tolist(), {"ColorMode": 0})
+    assert (got.raw.alarm.severity, got.raw.timeStamp.secondsPastEpoch) == (2, 17)
+    assert got.raw.codec.todict() == {"name": "", "parameters": None}

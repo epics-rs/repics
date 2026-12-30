@@ -12,6 +12,7 @@
 //! holding a clone of that array as the numpy array's base object
 //! (`crate::value::shared_to_numpy`, shared with the CA path).
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -19,13 +20,14 @@ use epics_pva_rs::proto::BitSet;
 use epics_pva_rs::pvdata::encode::default_value_for;
 use epics_pva_rs::pvdata::render_value;
 use epics_pva_rs::pvdata::{
-    FieldDesc, PvArray, PvField, ScalarType, ScalarValue, TypedScalarArray, UnionItem, VariantValue,
+    FieldDesc, PvArray, PvField, PvStructure, ScalarType, ScalarValue, TypedScalarArray, UnionItem,
+    VariantValue,
 };
 use numpy::{Element, PyReadonlyArray1};
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyAttributeError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PySet, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PySet, PyString, PyTuple};
 
 // ---------------------------------------------------------------------------
 // Descriptor helpers
@@ -90,6 +92,22 @@ fn children(desc: &FieldDesc, bit: usize) -> Vec<(&str, &FieldDesc, usize)> {
         b += child.total_bits();
     }
     out
+}
+
+/// Mark the leaves of each marked structure in its place, as pvxs marks what
+/// it decodes: a structure's own bit would outlast an unmark of its members.
+fn mark_leaves(desc: &FieldDesc, bit: usize, above: bool, marks: &mut BitSet) {
+    if let FieldDesc::Structure { fields, .. } = desc {
+        let whole = above || marks.get(bit);
+        marks.clear(bit);
+        let mut b = bit + 1;
+        for (_, child) in fields {
+            mark_leaves(child, b, whole, marks);
+            b += child.total_bits();
+        }
+    } else if above {
+        marks.set(bit);
+    }
 }
 
 fn scalar_code(st: ScalarType) -> &'static str {
@@ -431,6 +449,44 @@ pub struct Root {
 }
 
 impl Root {
+    /// Whether a structure that holds the field at `path` is marked.
+    fn marked_above(&self, path: &str) -> bool {
+        let above = path.match_indices('.').map(|(i, _)| &path[..i]);
+        std::iter::once("")
+            .chain(above)
+            .any(|p| self.desc.bit_for_path(p).is_some_and(|b| self.marks.get(b)))
+    }
+
+    /// Each marked leaf (structure marks expanded) by the names that lead to
+    /// it, never joined: a name may hold a dot.
+    pub fn marked_leaves(&self) -> Vec<(Vec<&str>, &PvField)> {
+        fn walk<'r>(
+            (desc, field, bit): (&'r FieldDesc, &'r PvField, usize),
+            (marks, above): (&BitSet, bool),
+            names: &mut Vec<&'r str>,
+            out: &mut Vec<(Vec<&'r str>, &'r PvField)>,
+        ) {
+            let marked = above || marks.get(bit);
+            match (desc, field) {
+                (FieldDesc::Structure { .. }, PvField::Structure(s)) => {
+                    for (name, d, b) in children(desc, bit) {
+                        if let Some(f) = s.get_field(name) {
+                            names.push(name);
+                            walk((d, f, b), (marks, marked), names, out);
+                            names.pop();
+                        }
+                    }
+                }
+                _ if marked => out.push((names.clone(), field)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        let root = (&*self.desc, &*self.field, 0);
+        walk(root, (&self.marks, false), &mut Vec::new(), &mut out);
+        out
+    }
+
     fn mark_span(&mut self, path: &str, val: bool) -> bool {
         let Some(sub) = desc_at(&self.desc, path) else {
             return false;
@@ -465,7 +521,9 @@ pub struct Value {
 }
 
 impl Value {
-    pub fn from_parts(desc: Arc<FieldDesc>, field: PvField, marks: BitSet) -> Self {
+    /// What was read or received, `marks` as the wire has them.
+    pub fn from_parts(desc: Arc<FieldDesc>, field: PvField, mut marks: BitSet) -> Self {
+        mark_leaves(&desc, 0, false, &mut marks);
         Value {
             root: Arc::new(Mutex::new(Root {
                 desc,
@@ -510,15 +568,17 @@ impl Value {
         Ok(f(&self.lock()))
     }
 
-    /// Marked leaf paths (structure marks expanded) with their fields.
-    pub fn marked_leaves(&self) -> PyResult<Vec<(String, PvField)>> {
-        let (desc, field, marks) = self.snapshot()?;
-        let mut paths = Vec::new();
-        collect_marked(&desc, 0, "", &marks, false, true, &mut paths);
-        Ok(paths
-            .into_iter()
-            .filter_map(|p| field_at(&field, &p).map(|f| (p, f.clone())))
-            .collect())
+    /// The whole root with every member that is not marked at its default.
+    pub fn marked_alone(&self) -> PyResult<(Arc<FieldDesc>, PvField, BitSet)> {
+        self.with_root(|g| {
+            let mut field = default_value_for(&g.desc);
+            for (names, leaf) in g.marked_leaves() {
+                if let Some(f) = member_mut(&mut field, names) {
+                    *f = leaf.clone();
+                }
+            }
+            (g.desc.clone(), field, g.marks.clone())
+        })
     }
 
     /// Convert `obj` for the field at `path`, then store what it changes.
@@ -533,7 +593,10 @@ impl Value {
         let sub = desc_at(&desc, path).ok_or_else(&missing)?;
         let bit = desc.bit_for_path(path).unwrap_or(0);
         let mut changes = Vec::new();
-        convert(py, sub, &[], bit, obj, &mut changes)?;
+        // Let go before the write, which would otherwise copy the root.
+        let held = self.lock().field.clone();
+        convert(py, sub, field_at(&held, path), &[], bit, obj, &mut changes)?;
+        drop(held);
         let mut g = self.lock();
         let root = &mut *g;
         let target = field_at_mut(Arc::make_mut(&mut root.field), path).ok_or_else(&missing)?;
@@ -572,6 +635,16 @@ impl Value {
         }
         field_to_py(py, sub, field_at(&root, &path).ok_or_else(missing)?)
     }
+}
+
+fn located<'a>(
+    desc: &'a FieldDesc,
+    root: &'a PvField,
+    path: &str,
+) -> PyResult<(&'a FieldDesc, &'a PvField)> {
+    desc_at(desc, path)
+        .zip(field_at(root, path))
+        .ok_or_else(|| PyKeyError::new_err(format!("no such member field {path:?}")))
 }
 
 /// Collect marked paths under `desc` (own bit `bit`, path `prefix`).
@@ -671,14 +744,21 @@ impl Value {
             Some(FieldDesc::Structure { fields, .. }) => {
                 Ok(fields.iter().map(|(n, _)| n.clone()).collect())
             }
-            _ => Err(PyTypeError::new_err("not a structure")),
+            Some(_) => Err(PyTypeError::new_err("not a structure")),
+            None => Err(PyKeyError::new_err(format!(
+                "no such member field {:?}",
+                self.prefix
+            ))),
         }
     }
 
-    fn items(&self, py: Python<'_>) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        self.keys()?
+    /// The members of this structure, or of member `key`.
+    #[pyo3(signature = (key=None))]
+    fn items(&self, py: Python<'_>, key: Option<&str>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+        let of = self.view(self.full(key.unwrap_or("")));
+        of.keys()?
             .into_iter()
-            .map(|k| Ok((k.clone(), self.item(py, &k)?)))
+            .map(|k| Ok((k.clone(), of.item(py, &k)?)))
             .collect()
     }
 
@@ -737,22 +817,18 @@ impl Value {
             };
             let start = g.desc.bit_for_path(&path).unwrap_or(0);
             let end = start + sub.total_bits();
-            if (start..end).any(|b| g.marks.get(b)) {
-                return Ok(true);
-            }
-            // Ancestors, innermost first.
-            let mut p = path.as_str();
-            while let Some(i) = p.rfind('.') {
-                p = &p[..i];
-                if g.desc.bit_for_path(p).is_some_and(|b| g.marks.get(b)) {
-                    return Ok(true);
-                }
-            }
-            if g.marks.get(0) {
+            if g.marks.any_in(start..end) || g.marked_above(&path) {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// `changedSet`, by the other name p4p has for it.
+    #[allow(non_snake_case)]
+    #[pyo3(signature = (expand=false, parents=false))]
+    fn asSet(&self, py: Python<'_>, expand: bool, parents: bool) -> PyResult<Py<PySet>> {
+        self.changedSet(py, expand, parents)
     }
 
     /// The set of marked field paths, relative to this view.
@@ -764,14 +840,9 @@ impl Value {
             return Err(PyKeyError::new_err("view path vanished"));
         };
         let bit = g.desc.bit_for_path(&self.prefix).unwrap_or(0);
-        let mut ancestor = g.marks.get(0);
-        let mut p = self.prefix.as_str();
-        while let Some(i) = p.rfind('.') {
-            p = &p[..i];
-            ancestor |= g.desc.bit_for_path(p).is_some_and(|b| g.marks.get(b));
-        }
+        let above = g.marked_above(&self.prefix);
         let mut paths = Vec::new();
-        collect_marked(sub, bit, "", &g.marks, ancestor, expand, &mut paths);
+        collect_marked(sub, bit, "", &g.marks, above, expand, &mut paths);
         drop(g);
         let mut out: BTreeSet<String> = paths.into_iter().collect();
         if parents {
@@ -860,45 +931,46 @@ impl Value {
         Ok(())
     }
 
-    /// A dict of this structure; nested structures become dicts.
-    #[pyo3(signature = (fields=None))]
-    fn todict(&self, py: Python<'_>, fields: Option<Vec<String>>) -> PyResult<Py<PyAny>> {
-        let vanished = || PyKeyError::new_err("view path vanished");
+    /// A dict of this structure, or of member `name`; nested structures
+    /// become dicts, or what `wrapper` makes of a list of pairs. A list in
+    /// place of `name` is `fields`, the members to take.
+    #[pyo3(signature = (name=None, wrapper=None, fields=None))]
+    fn todict(
+        &self,
+        py: Python<'_>,
+        name: Option<Names>,
+        wrapper: Option<&Bound<'_, PyAny>>,
+        fields: Option<Vec<String>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (name, fields) = match name {
+            Some(Names::One(name)) => (name, fields),
+            Some(Names::Many(fields)) => (String::new(), Some(fields)),
+            None => (String::new(), fields),
+        };
+        let plain = wrapper.map_or(Plain::Dict, Plain::Wrapped);
         let (desc, root) = self.share();
-        let desc = desc_at(&desc, &self.prefix).ok_or_else(vanished)?;
-        let field = field_at(&root, &self.prefix).ok_or_else(vanished)?;
-        let FieldDesc::Structure {
-            fields: members, ..
-        } = desc
-        else {
-            return Err(PyTypeError::new_err("not a structure"));
-        };
-        let PvField::Structure(s) = field else {
-            return Err(PyTypeError::new_err("not a structure"));
-        };
-        let out = PyDict::new(py);
-        for (name, child) in members {
-            if fields
-                .as_ref()
-                .is_some_and(|f| !f.iter().any(|x| x == name))
-            {
-                continue;
-            }
-            let Some(v) = s.get_field(name) else { continue };
-            out.set_item(name, field_to_plain_py(py, child, v)?)?;
+        match (located(&desc, &root, &self.full(&name))?, fields) {
+            ((desc, field), None) => to_py(py, desc, field, Some(plain)),
+            (
+                (
+                    FieldDesc::Structure {
+                        fields: members, ..
+                    },
+                    PvField::Structure(s),
+                ),
+                Some(only),
+            ) => members_to_plain(py, members, s, Some(&only), plain),
+            _ => Err(PyTypeError::new_err("not a structure")),
         }
-        Ok(out.into_any().unbind())
     }
 
-    /// A list of `(name, value)` pairs; nested structures become lists.
-    fn tolist(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let vanished = || PyKeyError::new_err("view path vanished");
+    /// A list of `(name, value)` pairs of this structure, or of member
+    /// `name`; nested structures become lists.
+    #[pyo3(signature = (name=None))]
+    fn tolist(&self, py: Python<'_>, name: Option<&str>) -> PyResult<Py<PyAny>> {
         let (desc, root) = self.share();
-        struct_to_list(
-            py,
-            desc_at(&desc, &self.prefix).ok_or_else(vanished)?,
-            field_at(&root, &self.prefix).ok_or_else(vanished)?,
-        )
+        let (desc, field) = located(&desc, &root, &self.full(name.unwrap_or("")))?;
+        to_py(py, desc, field, Some(Plain::List))
     }
 
     fn tostr(&self) -> PyResult<String> {
@@ -924,29 +996,6 @@ impl Value {
     fn __str__(&self) -> PyResult<String> {
         self.tostr()
     }
-}
-
-fn struct_to_list(py: Python<'_>, desc: &FieldDesc, field: &PvField) -> PyResult<Py<PyAny>> {
-    let (
-        FieldDesc::Structure {
-            fields: members, ..
-        },
-        PvField::Structure(s),
-    ) = (desc, field)
-    else {
-        return Err(PyTypeError::new_err("not a structure"));
-    };
-    let mut items = Vec::with_capacity(members.len());
-    for (name, child) in members {
-        let Some(v) = s.get_field(name) else { continue };
-        let conv = if matches!(child, FieldDesc::Structure { .. }) {
-            struct_to_list(py, child, v)?
-        } else {
-            field_to_plain_py(py, child, v)?
-        };
-        items.push((name.clone(), conv).into_py_any(py)?);
-    }
-    Ok(PyList::new(py, items)?.into_any().unbind())
 }
 
 // ---------------------------------------------------------------------------
@@ -1014,12 +1063,68 @@ fn untyped_array_to_py(py: Python<'_>, st: ScalarType, v: &[ScalarValue]) -> PyR
     }
 }
 
+/// A structure of an array, a union or a variant. These are stored and sent
+/// whole and carry no marks, so all of it counts as set.
 fn detached(desc: &FieldDesc, field: &PvField) -> Value {
-    Value::from_parts(Arc::new(desc.clone()), field.clone(), BitSet::new())
+    let marks = BitSet::all_set(desc.total_bits());
+    Value::from_parts(Arc::new(desc.clone()), field.clone(), marks)
 }
 
-/// Convert a non-structure field; structures become detached `Value`s.
+/// The first argument of `Value.todict`.
+#[derive(FromPyObject)]
+enum Names {
+    One(String),
+    Many(Vec<String>),
+}
+
+/// What a structure becomes in place of a `Value`, at every depth.
+#[derive(Clone, Copy)]
+enum Plain<'a> {
+    Dict,
+    /// A list of `(name, value)` pairs.
+    List,
+    /// What this callable returns for that list.
+    Wrapped(&'a Bound<'a, PyAny>),
+}
+
+/// The members of `s`, or those that `only` names.
+fn members_to_plain(
+    py: Python<'_>,
+    members: &[(String, FieldDesc)],
+    s: &PvStructure,
+    only: Option<&[String]>,
+    plain: Plain<'_>,
+) -> PyResult<Py<PyAny>> {
+    let pairs = members
+        .iter()
+        .filter(|(name, _)| only.is_none_or(|o| o.contains(name)))
+        .filter_map(|(name, d)| Some((name, d, s.get_field(name)?)))
+        .map(|(name, d, v)| Ok((name, to_py(py, d, v, Some(plain))?)));
+    match plain {
+        Plain::Dict => {
+            let out = PyDict::new(py);
+            for pair in pairs {
+                let (name, v) = pair?;
+                out.set_item(name, v)?;
+            }
+            out.into_py_any(py)
+        }
+        Plain::List => pairs.collect::<PyResult<Vec<_>>>()?.into_py_any(py),
+        Plain::Wrapped(f) => Ok(f.call1((pairs.collect::<PyResult<Vec<_>>>()?,))?.unbind()),
+    }
+}
+
+/// Structures become detached `Value`s.
 pub fn field_to_py(py: Python<'_>, desc: &FieldDesc, field: &PvField) -> PyResult<Py<PyAny>> {
+    to_py(py, desc, field, None)
+}
+
+fn to_py(
+    py: Python<'_>,
+    desc: &FieldDesc,
+    field: &PvField,
+    plain: Option<Plain<'_>>,
+) -> PyResult<Py<PyAny>> {
     match (desc, field) {
         (_, PvField::Scalar(v)) => scalar_to_py(py, v),
         (_, PvField::ScalarArrayTyped(a)) => typed_array_to_py(py, a),
@@ -1028,9 +1133,15 @@ pub fn field_to_py(py: Python<'_>, desc: &FieldDesc, field: &PvField) -> PyResul
             let st = v.first().map_or(ScalarType::Double, |s| s.scalar_type());
             untyped_array_to_py(py, st, v)
         }
-        (FieldDesc::Structure { .. }, PvField::Structure(_)) => {
-            detached(desc, field).into_py_any(py)
-        }
+        (
+            FieldDesc::Structure {
+                fields: members, ..
+            },
+            PvField::Structure(s),
+        ) => match plain {
+            Some(plain) => members_to_plain(py, members, s, None, plain),
+            None => detached(desc, field).into_py_any(py),
+        },
         (FieldDesc::StructureArray { struct_id, fields }, PvField::StructureArray(items)) => {
             let elem = FieldDesc::Structure {
                 struct_id: struct_id.clone(),
@@ -1039,7 +1150,7 @@ pub fn field_to_py(py: Python<'_>, desc: &FieldDesc, field: &PvField) -> PyResul
             let out = items
                 .iter()
                 .map(|it| match it {
-                    Some(s) => detached(&elem, &PvField::Structure(s.clone())).into_py_any(py),
+                    Some(s) => to_py(py, &elem, &PvField::Structure(s.clone()), plain),
                     None => Ok(py.None()),
                 })
                 .collect::<PyResult<Vec<_>>>()?;
@@ -1051,7 +1162,7 @@ pub fn field_to_py(py: Python<'_>, desc: &FieldDesc, field: &PvField) -> PyResul
                 selector, value, ..
             },
         ) => match variants.get(usize::try_from(*selector).unwrap_or(usize::MAX)) {
-            Some((_, vdesc)) => field_to_py(py, vdesc, value),
+            Some((_, vdesc)) => to_py(py, vdesc, value, plain),
             None => Ok(py.None()),
         },
         (FieldDesc::UnionArray { variants, .. }, PvField::UnionArray(items)) => {
@@ -1061,7 +1172,7 @@ pub fn field_to_py(py: Python<'_>, desc: &FieldDesc, field: &PvField) -> PyResul
                     Some(UnionItem {
                         selector, value, ..
                     }) => match variants.get(usize::try_from(*selector).unwrap_or(usize::MAX)) {
-                        Some((_, vdesc)) => field_to_py(py, vdesc, value),
+                        Some((_, vdesc)) => to_py(py, vdesc, value, plain),
                         None => Ok(py.None()),
                     },
                     None => Ok(py.None()),
@@ -1069,12 +1180,12 @@ pub fn field_to_py(py: Python<'_>, desc: &FieldDesc, field: &PvField) -> PyResul
                 .collect::<PyResult<Vec<_>>>()?;
             Ok(PyList::new(py, out)?.into_any().unbind())
         }
-        (_, PvField::Variant(v)) => variant_to_py(py, v),
+        (_, PvField::Variant(v)) => variant_to_py(py, v, plain),
         (_, PvField::VariantArray(items)) => {
             let out = items
                 .iter()
                 .map(|it| match it {
-                    Some(v) => variant_to_py(py, v),
+                    Some(v) => variant_to_py(py, v, plain),
                     None => Ok(py.None()),
                 })
                 .collect::<PyResult<Vec<_>>>()?;
@@ -1087,60 +1198,15 @@ pub fn field_to_py(py: Python<'_>, desc: &FieldDesc, field: &PvField) -> PyResul
     }
 }
 
-fn variant_to_py(py: Python<'_>, v: &VariantValue) -> PyResult<Py<PyAny>> {
+fn variant_to_py(
+    py: Python<'_>,
+    v: &VariantValue,
+    plain: Option<Plain<'_>>,
+) -> PyResult<Py<PyAny>> {
     match (&v.desc, &v.value) {
         (_, PvField::Null) => Ok(py.None()),
-        (Some(d), f) => field_to_py(py, d, f),
-        (None, f) => field_to_py(py, &f.descriptor(), f),
-    }
-}
-
-/// Like `field_to_py` but structures become dicts (for `todict`).
-fn field_to_plain_py(py: Python<'_>, desc: &FieldDesc, field: &PvField) -> PyResult<Py<PyAny>> {
-    match (desc, field) {
-        (
-            FieldDesc::Structure {
-                fields: members, ..
-            },
-            PvField::Structure(s),
-        ) => {
-            let out = PyDict::new(py);
-            for (name, child) in members {
-                if let Some(v) = s.get_field(name) {
-                    out.set_item(name, field_to_plain_py(py, child, v)?)?;
-                }
-            }
-            Ok(out.into_any().unbind())
-        }
-        (FieldDesc::StructureArray { struct_id, fields }, PvField::StructureArray(items)) => {
-            let elem = FieldDesc::Structure {
-                struct_id: struct_id.clone(),
-                fields: fields.clone(),
-            };
-            let out = items
-                .iter()
-                .map(|it| match it {
-                    Some(s) => field_to_plain_py(py, &elem, &PvField::Structure(s.clone())),
-                    None => Ok(py.None()),
-                })
-                .collect::<PyResult<Vec<_>>>()?;
-            Ok(PyList::new(py, out)?.into_any().unbind())
-        }
-        (
-            FieldDesc::Union { variants, .. },
-            PvField::Union {
-                selector, value, ..
-            },
-        ) => match variants.get(usize::try_from(*selector).unwrap_or(usize::MAX)) {
-            Some((_, vdesc)) => field_to_plain_py(py, vdesc, value),
-            None => Ok(py.None()),
-        },
-        (_, PvField::Variant(v)) => match (&v.desc, &v.value) {
-            (_, PvField::Null) => Ok(py.None()),
-            (Some(d), f) => field_to_plain_py(py, d, f),
-            (None, f) => field_to_plain_py(py, &f.descriptor(), f),
-        },
-        _ => field_to_py(py, desc, field),
+        (Some(d), f) => to_py(py, d, f, plain),
+        (None, f) => to_py(py, &f.descriptor(), f, plain),
     }
 }
 
@@ -1155,9 +1221,21 @@ fn type_name(obj: &Bound<'_, PyAny>) -> String {
         .unwrap_or_default()
 }
 
+fn is_text(obj: &Bound<'_, PyAny>) -> bool {
+    obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>()
+}
+
+/// A `str`, or the UTF-8 that `bytes` hold; `None` for any other object.
+fn text<'a>(obj: &'a Bound<'_, PyAny>) -> PyResult<Option<Cow<'a, str>>> {
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        let s: String = b.call_method0("decode")?.extract()?;
+        return Ok(Some(s.into()));
+    }
+    obj.cast::<PyString>().ok().map(|s| s.to_cow()).transpose()
+}
+
 pub fn py_to_scalar(obj: &Bound<'_, PyAny>, st: ScalarType) -> PyResult<ScalarValue> {
-    if let Ok(s) = obj.cast::<PyString>() {
-        let s = s.to_cow()?;
+    if let Some(s) = text(obj)? {
         return ScalarValue::parse(st, &s).map_err(PyValueError::new_err);
     }
     if let Ok(b) = obj.cast::<PyBool>() {
@@ -1273,11 +1351,20 @@ pub fn py_to_array(
         ScalarType::Float => TypedScalarArray::Float(to_arc(py, obj, d)?),
         ScalarType::Double => TypedScalarArray::Double(to_arc(py, obj, d)?),
         ScalarType::String => {
-            let items = if obj.cast::<PyString>().is_ok() {
-                vec![obj.str()?.to_cow()?.as_ref().into()]
+            let empty = |b: &Bound<'_, PyBytes>| b.as_bytes().is_empty();
+            let items = if obj.cast::<PyBytes>().is_ok_and(empty) {
+                vec![]
+            } else if let Some(s) = text(obj)? {
+                vec![s.as_ref().into()]
             } else {
                 obj.try_iter()?
-                    .map(|it| Ok(it?.str()?.to_cow()?.as_ref().into()))
+                    .map(|it| {
+                        let it = it?;
+                        Ok(match text(&it)? {
+                            Some(s) => s.as_ref().into(),
+                            None => it.str()?.to_cow()?.as_ref().into(),
+                        })
+                    })
                     .collect::<PyResult<Vec<_>>>()?
             };
             TypedScalarArray::String(items.into())
@@ -1304,7 +1391,7 @@ fn infer_desc(obj: &Bound<'_, PyAny>) -> PyResult<Option<FieldDesc>> {
     if obj.cast::<PyFloat>().is_ok() {
         return Ok(Some(FieldDesc::Scalar(ScalarType::Double)));
     }
-    if obj.cast::<PyString>().is_ok() {
+    if is_text(obj) {
         return Ok(Some(FieldDesc::Scalar(ScalarType::String)));
     }
     if obj.hasattr("dtype")? && obj.hasattr("shape")? {
@@ -1332,7 +1419,7 @@ fn infer_desc(obj: &Bound<'_, PyAny>) -> PyResult<Option<FieldDesc>> {
         }));
     }
     if let Ok(list) = obj.cast::<PyList>() {
-        let all_str = list.len() > 0 && list.iter().all(|e| e.is_instance_of::<PyString>());
+        let all_str = list.len() > 0 && list.iter().all(|e| is_text(&e));
         return Ok(Some(FieldDesc::ScalarArray(if all_str {
             ScalarType::String
         } else {
@@ -1354,23 +1441,41 @@ fn infer_desc(obj: &Bound<'_, PyAny>) -> PyResult<Option<FieldDesc>> {
 
 /// Build a fresh field of `desc` from `obj`.
 fn build(py: Python<'_>, desc: &FieldDesc, obj: &Bound<'_, PyAny>) -> PyResult<PvField> {
+    Ok(build_onto(py, desc, None, obj)?.unwrap_or_else(|| default_value_for(desc)))
+}
+
+/// `held` with what `obj` assigns in it, `None` when that is nothing.
+fn build_onto(
+    py: Python<'_>,
+    desc: &FieldDesc,
+    held: Option<&PvField>,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<Option<PvField>> {
     let mut changes = Vec::new();
-    convert(py, desc, &[], 0, obj, &mut changes)?;
-    let mut f = default_value_for(desc);
+    convert(py, desc, held, &[], 0, obj, &mut changes)?;
+    match changes.as_slice() {
+        [] => return Ok(None),
+        [whole] if whole.names.is_empty() => return Ok(changes.pop().map(|c| c.field)),
+        _ => {}
+    }
+    let mut f = held.cloned().unwrap_or_else(|| default_value_for(desc));
     for c in changes {
         *member_mut(&mut f, c.names.iter().copied())
             .ok_or_else(|| PyKeyError::new_err(c.names.join(".")))? = c.field;
     }
-    Ok(f)
+    Ok(Some(f))
 }
 
-fn pick_union_variant<'a>(
-    variants: &'a [(String, FieldDesc)],
-    obj: &Bound<'_, PyAny>,
-) -> PyResult<(usize, &'a str, &'a FieldDesc)> {
-    let wanted = infer_desc(obj)?;
+fn pick_union_variant(variants: &[(String, FieldDesc)], obj: &Bound<'_, PyAny>) -> PyResult<usize> {
+    // A dict has no type to infer; it can only be a structure.
+    let is_dict = obj.is_instance_of::<PyDict>();
+    let wanted = if is_dict { None } else { infer_desc(obj)? };
+    if let Some(w @ FieldDesc::Structure { .. }) = &wanted {
+        return member_for(variants, None, w);
+    }
     let pred = |d: &FieldDesc| -> bool {
         match (&wanted, d) {
+            (None, FieldDesc::Structure { .. }) => is_dict,
             (
                 Some(FieldDesc::Scalar(ScalarType::String)),
                 FieldDesc::Scalar(ScalarType::String),
@@ -1386,12 +1491,11 @@ fn pick_union_variant<'a>(
                 matches!(st, ScalarType::Double | ScalarType::Float)
             }
             (Some(FieldDesc::ScalarArray(w)), FieldDesc::ScalarArray(st)) => w == st,
-            (Some(FieldDesc::Structure { .. }), FieldDesc::Structure { .. }) => true,
             _ => false,
         }
     };
-    if let Some((i, (n, d))) = variants.iter().enumerate().find(|(_, (_, d))| pred(d)) {
-        return Ok((i, n, d));
+    if let Some(i) = variants.iter().position(|(_, d)| pred(d)) {
+        return Ok(i);
     }
     // Second pass: any array member for an array, any numeric for a number.
     let loose = |d: &FieldDesc| -> bool {
@@ -1403,16 +1507,8 @@ fn pick_union_variant<'a>(
             _ => false,
         }
     };
-    if let Some((i, (n, d))) = variants.iter().enumerate().find(|(_, (_, d))| loose(d)) {
-        return Ok((i, n, d));
-    }
-    if obj.cast::<PyDict>().is_ok()
-        && let Some((i, (n, d))) = variants
-            .iter()
-            .enumerate()
-            .find(|(_, (_, d))| matches!(d, FieldDesc::Structure { .. }))
-    {
-        return Ok((i, n, d));
+    if let Some(i) = variants.iter().position(|(_, d)| loose(d)) {
+        return Ok(i);
     }
     Err(PyValueError::new_err(format!(
         "no union member accepts a {}; select one with (name, value)",
@@ -1420,43 +1516,75 @@ fn pick_union_variant<'a>(
     )))
 }
 
+/// The union that `obj` makes of `held`, `None` when it assigns nothing. What
+/// goes into the member selected there leaves that member's other fields
+/// alone; a bare Value is a member of its own.
 fn build_union(
     py: Python<'_>,
     variants: &[(String, FieldDesc)],
+    held: Option<&PvField>,
     obj: &Bound<'_, PyAny>,
-) -> PyResult<PvField> {
+) -> PyResult<Option<PvField>> {
     if obj.is_none() {
-        return Ok(PvField::Union {
+        return Ok(Some(PvField::Union {
             selector: -1,
             variant_name: String::new(),
             value: Box::new(PvField::Null),
-        });
+        }));
     }
-    let (idx, name, vdesc, payload) = if let Ok(t) = obj.cast::<PyTuple>() {
+    let selected = match held {
+        Some(PvField::Union {
+            selector, value, ..
+        }) => usize::try_from(*selector).ok().zip(Some(&**value)),
+        _ => None,
+    };
+    let (idx, payload) = if let Ok(t) = obj.cast::<PyTuple>() {
         if t.len() != 2 {
             return Err(PyValueError::new_err(
                 "union assignment tuple must be (member, value)",
             ));
         }
         let name: String = t.get_item(0)?.extract()?;
-        let (idx, (n, d)) = variants
+        let idx = variants
             .iter()
-            .enumerate()
-            .find(|(_, (n, _))| *n == name)
+            .position(|(n, _)| *n == name)
             .ok_or_else(|| PyKeyError::new_err(format!("union has no member {name:?}")))?;
-        (idx, n.as_str(), d, t.get_item(1)?)
+        (idx, t.get_item(1)?)
     } else {
-        let (idx, n, d) = pick_union_variant(variants, obj)?;
-        (idx, n, d, obj.clone())
+        let structure = |i: &usize| matches!(variants[*i].1, FieldDesc::Structure { .. });
+        let idx = match selected.map(|(i, _)| i).filter(structure) {
+            Some(i) if obj.is_instance_of::<PyDict>() => i,
+            _ => pick_union_variant(variants, obj)?,
+        };
+        (idx, obj.clone())
     };
-    Ok(PvField::Union {
+    let (name, desc) = &variants[idx];
+    let onto = selected
+        .filter(|(i, _)| *i == idx && !obj.is_instance_of::<Value>())
+        .map(|(_, value)| value);
+    let value = match build_onto(py, desc, onto, &payload)? {
+        Some(value) => value,
+        None if onto.is_some() => return Ok(None),
+        None => default_value_for(desc),
+    };
+    Ok(Some(PvField::Union {
         selector: idx as i32,
-        variant_name: name.to_string(),
-        value: Box::new(build(py, vdesc, &payload)?),
-    })
+        variant_name: name.clone(),
+        value: Box::new(value),
+    }))
 }
 
+/// A variant takes a Value as it is, with the members that are not marked.
 fn build_variant(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<VariantValue> {
+    if let Ok(v) = obj.cast::<Value>() {
+        let v = v.get();
+        let (desc, root) = v.share();
+        let (desc, value) = located(&desc, &root, &v.prefix)?;
+        return Ok(VariantValue {
+            desc: Some(desc.clone()),
+            value: value.clone(),
+        });
+    }
     match infer_desc(obj)? {
         None => Ok(VariantValue {
             desc: None,
@@ -1480,11 +1608,259 @@ struct Change<'a> {
     field: PvField,
 }
 
+fn child<'a>(
+    members: &[(&'a str, &'a FieldDesc, usize)],
+    key: &str,
+) -> PyResult<(&'a str, &'a FieldDesc, usize)> {
+    members
+        .iter()
+        .find(|(n, _, _)| *n == key)
+        .copied()
+        .ok_or_else(|| PyKeyError::new_err(format!("no such member field {key:?}")))
+}
+
+/// `field` as the object that assigns it to a field of type `to`. A bare
+/// value has lost its type, so what goes into a union names its member.
+fn member_to_py(
+    py: Python<'_>,
+    to: &FieldDesc,
+    from: &FieldDesc,
+    field: &PvField,
+) -> PyResult<Py<PyAny>> {
+    match (to, from, field) {
+        (
+            FieldDesc::Union { variants: to, .. },
+            FieldDesc::Union { variants, .. },
+            PvField::Union {
+                selector, value, ..
+            },
+        ) => selected_to_py(py, to, variants, *selector, value),
+        (FieldDesc::Union { variants: to, .. }, _, PvField::Variant(v)) => {
+            into_union(py, to, None, v.desc.as_ref(), &v.value)
+        }
+        (
+            FieldDesc::UnionArray { variants: to, .. },
+            FieldDesc::UnionArray { variants, .. },
+            PvField::UnionArray(items),
+        ) => items
+            .iter()
+            .map(|it| match it {
+                Some(it) => selected_to_py(py, to, variants, it.selector, &it.value),
+                None => Ok(py.None()),
+            })
+            .collect::<PyResult<Vec<_>>>()?
+            .into_py_any(py),
+        (FieldDesc::UnionArray { variants: to, .. }, _, PvField::VariantArray(items)) => items
+            .iter()
+            .map(|it| match it {
+                Some(v) => into_union(py, to, None, v.desc.as_ref(), &v.value),
+                None => Ok(py.None()),
+            })
+            .collect::<PyResult<Vec<_>>>()?
+            .into_py_any(py),
+        _ => field_to_py(py, from, field),
+    }
+}
+
+fn selected_to_py(
+    py: Python<'_>,
+    to: &[(String, FieldDesc)],
+    from: &[(String, FieldDesc)],
+    selector: i32,
+    value: &PvField,
+) -> PyResult<Py<PyAny>> {
+    let member = usize::try_from(selector).ok().and_then(|i| from.get(i));
+    let name = member.map(|(name, _)| name.as_str());
+    into_union(py, to, name, member.map(|(_, d)| d), value)
+}
+
+/// `value` of type `from`, held by a member `name` or by a variant, with the
+/// name of the member of `to` that takes it.
+fn into_union(
+    py: Python<'_>,
+    to: &[(String, FieldDesc)],
+    name: Option<&str>,
+    from: Option<&FieldDesc>,
+    value: &PvField,
+) -> PyResult<Py<PyAny>> {
+    let Some(from) = from else {
+        return Ok(py.None());
+    };
+    let (name, to) = &to[member_for(to, name, from)?];
+    (name, member_to_py(py, to, from, value)?).into_py_any(py)
+}
+
+/// The member of a union for a value of type `from`: one of that type, else
+/// one that holds every value of it; of several the one called `name`, else
+/// the first.
+fn member_for(
+    members: &[(String, FieldDesc)],
+    name: Option<&str>,
+    from: &FieldDesc,
+) -> PyResult<usize> {
+    let find = |fits: fn(&FieldDesc, &FieldDesc) -> bool| {
+        let fitting = || {
+            members
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, d))| fits(d, from))
+        };
+        fitting()
+            .find(|(_, (n, _))| Some(n.as_str()) == name)
+            .or_else(|| fitting().next())
+            .map(|(i, _)| i)
+    };
+    find(|to, from| to == from)
+        .or_else(|| find(holds))
+        .ok_or_else(|| {
+            PyValueError::new_err(
+                "no union member has the type of the value or a wider one; \
+                 select one with (name, value)",
+            )
+        })
+}
+
+/// Whether a field of type `to` holds every value of type `from`. What a
+/// union holds is looked at when it is copied, by its own `member_for`.
+fn holds(to: &FieldDesc, from: &FieldDesc) -> bool {
+    use FieldDesc::*;
+    match (to, from) {
+        (Scalar(to), Scalar(from)) | (ScalarArray(to), ScalarArray(from)) => {
+            holds_scalar(*to, *from)
+        }
+        (Structure { fields: to, .. }, Structure { fields, .. })
+        | (StructureArray { fields: to, .. }, StructureArray { fields, .. }) => fields
+            .iter()
+            .all(|(name, from)| to.iter().any(|(n, to)| n == name && holds(to, from))),
+        (Union { .. }, Union { .. } | Variant)
+        | (UnionArray { .. }, UnionArray { .. } | VariantArray) => true,
+        _ => to == from,
+    }
+}
+
+fn holds_scalar(to: ScalarType, from: ScalarType) -> bool {
+    use ScalarType::*;
+    /// The bits of an integer without its sign, and whether it has one.
+    fn integer(st: ScalarType) -> Option<(u32, bool)> {
+        Some(match st {
+            Byte => (7, true),
+            UByte => (8, false),
+            Short => (15, true),
+            UShort => (16, false),
+            Int => (31, true),
+            UInt => (32, false),
+            Long => (63, true),
+            ULong => (64, false),
+            _ => return None,
+        })
+    }
+    match (integer(from), to) {
+        (None, _) => to == from || (to, from) == (Double, Float),
+        (Some((bits, _)), Float) => bits <= f32::MANTISSA_DIGITS,
+        (Some((bits, _)), Double) => bits <= f64::MANTISSA_DIGITS,
+        (Some((bits, signed)), _) => {
+            integer(to).is_some_and(|(room, sign)| room >= bits && (sign || !signed))
+        }
+    }
+}
+
+/// A structure read from a Value.
+struct Source<'s> {
+    desc: &'s FieldDesc,
+    value: &'s PvField,
+    bit: usize,
+    marks: &'s BitSet,
+    /// It is marked itself, or a structure that holds it is.
+    whole: bool,
+}
+
+/// `convert` for a structure read from a Value: what is marked there.
+fn convert_members<'a>(
+    py: Python<'_>,
+    desc: &'a FieldDesc,
+    names: &[&'a str],
+    bit: usize,
+    from: Source<'_>,
+    changes: &mut Vec<Change<'a>>,
+) -> PyResult<()> {
+    let PvField::Structure(value) = from.value else {
+        return Err(PyTypeError::new_err("not a structure"));
+    };
+    let members = children(desc, bit);
+    for (key, d, sbit) in children(from.desc, from.bit) {
+        let whole = from.whole || from.marks.get(sbit);
+        if !whole && !from.marks.any_in(sbit..sbit + d.total_bits()) {
+            continue;
+        }
+        let Some(v) = value.get_field(key) else {
+            continue;
+        };
+        let (name, cdesc, cbit) = child(&members, key)?;
+        let names = [names, &[name]].concat();
+        if let (FieldDesc::Structure { .. }, FieldDesc::Structure { .. }) = (cdesc, d) {
+            let from = Source {
+                desc: d,
+                value: v,
+                bit: sbit,
+                whole,
+                ..from
+            };
+            convert_members(py, cdesc, &names, cbit, from, changes)?;
+        } else if cdesc == d {
+            changes.push(Change {
+                names,
+                bit: cbit,
+                field: v.clone(),
+            });
+        } else {
+            let obj = member_to_py(py, cdesc, d, v)?.into_bound(py);
+            // A bare value is an enum_t's index only if a program gives it.
+            if matches!(cdesc, FieldDesc::Structure { .. }) && !obj.is_instance_of::<Value>() {
+                return Err(no_structure(&obj));
+            }
+            convert(py, cdesc, None, &names, cbit, &obj, changes)?;
+        }
+    }
+    Ok(())
+}
+
+fn no_structure(obj: &Bound<'_, PyAny>) -> PyErr {
+    PyTypeError::new_err(format!(
+        "a structure takes a dict or Value, not {}",
+        type_name(obj)
+    ))
+}
+
+/// The index of the choice of an `enum_t` that `obj` names; `None` if `obj` is
+/// the index itself, as a number or as text.
+fn choice_index(held: Option<&PvField>, obj: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
+    let Some(label) = text(obj)? else {
+        return Ok(None);
+    };
+    let choices: Vec<_> = match held {
+        Some(PvField::Structure(s)) => match s.get_field("choices") {
+            Some(PvField::ScalarArrayTyped(TypedScalarArray::String(a))) => {
+                a.iter().map(|c| c.as_str_lossy()).collect()
+            }
+            _ => vec![],
+        },
+        _ => vec![],
+    };
+    let found = choices.iter().position(|c| *c == label);
+    if found.is_none() && ScalarValue::parse(ScalarType::Int, &label).is_err() {
+        return Err(PyValueError::new_err(format!(
+            "{label:?} is neither an index nor one of the choices {choices:?}"
+        )));
+    }
+    Ok(found)
+}
+
 /// Convert `obj` for the field of type `desc` that `names` lead to (bit index
-/// `bit`) into the changes that assign it.
+/// `bit`) and that holds `held` into the changes that assign it.
 fn convert<'a>(
     py: Python<'_>,
     desc: &'a FieldDesc,
+    held: Option<&PvField>,
     names: &[&'a str],
     bit: usize,
     obj: &Bound<'_, PyAny>,
@@ -1493,25 +1869,46 @@ fn convert<'a>(
     let field = match desc {
         FieldDesc::Scalar(st) => PvField::Scalar(py_to_scalar(obj, *st)?),
         FieldDesc::ScalarArray(st) => PvField::ScalarArrayTyped(py_to_array(py, obj, *st)?),
-        FieldDesc::Structure { .. } => {
-            let obj = match obj.cast::<Value>() {
-                Ok(v) => v.get().todict(py, None)?.into_bound(py),
-                Err(_) => obj.clone(),
-            };
-            let dict = obj.cast::<PyDict>().map_err(|_| {
-                PyTypeError::new_err(format!(
-                    "a structure takes a dict or Value, not {}",
-                    type_name(&obj)
-                ))
-            })?;
+        FieldDesc::Structure { struct_id, .. } => {
+            if let Ok(v) = obj.cast::<Value>() {
+                let v = v.get();
+                let g = v.lock();
+                let (root, field, marks) = (g.desc.clone(), g.field.clone(), g.marks.clone());
+                let whole = g.marked_above(&v.prefix);
+                drop(g);
+                let (desc_from, value) = located(&root, &field, &v.prefix)?;
+                let bit_from = root.bit_for_path(&v.prefix).unwrap_or(0);
+                let from = Source {
+                    desc: desc_from,
+                    value,
+                    bit: bit_from,
+                    marks: &marks,
+                    whole: whole || marks.get(bit_from),
+                };
+                return convert_members(py, desc, names, bit, from, changes);
+            }
             let members = children(desc, bit);
+            let Ok(dict) = obj.cast::<PyDict>() else {
+                if struct_id != "enum_t" {
+                    return Err(no_structure(obj));
+                }
+                let (name, cdesc, cbit) = child(&members, "index")?;
+                let index = match choice_index(held, obj)? {
+                    Some(index) => index.into_bound_py_any(py)?,
+                    None => obj.clone(),
+                };
+                let names = [names, &[name]].concat();
+                return convert(py, cdesc, None, &names, cbit, &index, changes);
+            };
             for (k, v) in dict.iter() {
                 let key: String = k.extract()?;
-                let &(name, cdesc, cbit) = members
-                    .iter()
-                    .find(|(n, _, _)| *n == key)
-                    .ok_or_else(|| PyKeyError::new_err(format!("no such member field {key:?}")))?;
-                convert(py, cdesc, &[names, &[name]].concat(), cbit, &v, changes)?;
+                let (name, cdesc, cbit) = child(&members, &key)?;
+                let held = match held {
+                    Some(PvField::Structure(s)) => s.get_field(name),
+                    _ => None,
+                };
+                let names = [names, &[name]].concat();
+                convert(py, cdesc, held, &names, cbit, &v, changes)?;
             }
             return Ok(());
         }
@@ -1534,18 +1931,21 @@ fn convert<'a>(
             }
             PvField::StructureArray(items)
         }
-        FieldDesc::Union { variants, .. } => build_union(py, variants, obj)?,
+        FieldDesc::Union { variants, .. } => match build_union(py, variants, held, obj)? {
+            Some(union) => union,
+            None => return Ok(()),
+        },
         FieldDesc::UnionArray { variants, .. } => {
             let mut items = Vec::new();
             for it in obj.try_iter()? {
                 let it = it?;
-                match build_union(py, variants, &it)? {
-                    PvField::Union { selector: -1, .. } => items.push(None),
-                    PvField::Union {
+                match build_union(py, variants, None, &it)? {
+                    Some(PvField::Union { selector: -1, .. }) => items.push(None),
+                    Some(PvField::Union {
                         selector,
                         variant_name,
                         value,
-                    } => items.push(Some(UnionItem {
+                    }) => items.push(Some(UnionItem {
                         selector,
                         variant_name,
                         value: *value,
