@@ -9,17 +9,49 @@ function.
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import weakref
 from typing import Any, Callable
 
 from .._repics import PvaContext, PvaError, PvaMonitorHub, Type, Value
 from .._monitor import LoopDispatcher, per_loop
-from ._common import Wrapping, effective_conf, put_plan, rpc_argument, settle_puts
+from ._common import Cancelled as Cancelled
+from ._common import Disconnected as Disconnected
+from ._common import Finished as Finished
+from ._common import (
+    RemoteError,
+    Wrapping,
+    effective_conf,
+    put_plan,
+    rpc_argument,
+    settle_puts,
+)
 from ._common import log as _log
 from ._monitor import SubscriptionBase
 
-__all__ = ["Context", "Subscription"]
+__all__ = [
+    "Context",
+    "Subscription",
+    "Type",
+    "Value",
+    "RemoteError",
+    "timesout",
+]
+
+
+def timesout(deftimeout: float | None = 5.0) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Give a coroutine function a ``timeout=`` for the whole call, in
+    seconds; None waits without limit."""
+
+    def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        async def wrapper(*args: Any, timeout: float | None = deftimeout, **kws: Any) -> Any:
+            return await asyncio.wait_for(fn(*args, **kws), timeout)
+
+        return wrapper
+
+    return decorate
 
 
 def _is_list(x: Any) -> bool:
