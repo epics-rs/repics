@@ -95,7 +95,9 @@ class Wrapping:
     def __init__(self, nt: Any = None, unwrap: Any = None):
         self.unwrapper: ClientUnwrapper = buildNT(nt, unwrap)
 
-    def unwrap(self, V: Value, name: str) -> Any:
+    def unwrap(self, V: Value | None, name: str) -> Any:
+        if V is None:  # an RPC can be answered without a value
+            return None
         return named(self.unwrapper.unwrap(V), name)
 
     def assign(self, V: Value, values: Any) -> Value:

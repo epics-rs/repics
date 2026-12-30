@@ -40,6 +40,13 @@ class _Handler:
         op.done(NTScalar("d").wrap(float(q.a) + float(q.b)))
 
 
+class _Command:
+    """RPC handler that acts and answers without a value."""
+
+    def rpc(self, pv, op):
+        op.done()
+
+
 @pytest.fixture(scope="session")
 def p4p_pvs():
     nt = NTScalar("d", display=True, control=True, valueAlarm=True)
@@ -69,6 +76,7 @@ def p4p_pvs():
         "enum": enum,
         "table": table,
         "ndarray": ndarray,
+        "command": SharedPV(handler=_Command(), nt=NTScalar("i"), initial=0),
     }
     provider = StaticProvider("repics-test")
     for name, pv in pvs.items():

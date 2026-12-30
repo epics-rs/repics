@@ -69,6 +69,17 @@ def test_client_get_put_rpc(p4p_pvs, p4p_conf, pvname):
     asyncio.run(main())
 
 
+@pytest.mark.parametrize("policy", [{}, {"nt": False}, {"unwrap": {"epics:nt/NTScalar:1.0": lambda V: V.value}}])
+def test_client_rpc_answered_without_a_value(p4p_conf, pvname, policy):
+    async def main():
+        arg = NTURI([]).wrap(pvname("command"))
+        async with Context("pva", conf=p4p_conf, useenv=False, **policy) as C:
+            assert await C.rpc(pvname("command"), arg) is None
+            assert await C.rpc(pvname("command"), arg, throw=False) is None
+
+    asyncio.run(main())
+
+
 def test_client_monitor_with_coroutine_callback(p4p_pvs, p4p_conf, pvname):
     async def main():
         got = []
