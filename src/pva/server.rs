@@ -893,21 +893,6 @@ impl PvaProvider {
         source.inner.remove(name);
         removed
     }
-
-    fn keys(&self) -> Vec<String> {
-        let Some(source) = self.source.here() else {
-            return Vec::new();
-        };
-        let mut names: Vec<String> = source
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .cloned()
-            .collect();
-        names.sort();
-        names
-    }
 }
 
 // ---------------------------------------------------------------------------

@@ -9,7 +9,7 @@ import pytest
 pytestmark = pytest.mark.skipif(not hasattr(os, "fork"), reason="no fork here")
 
 PARENT = """
-import asyncio, os, signal, sys, threading
+import asyncio, gc, os, signal, sys, threading
 import repics._context, repics.ca.asyncio, repics.ca.server, repics.pva.asyncio, repics.pva.server
 from repics import ca, pva
 from repics.pv import PV, get_pv
@@ -122,6 +122,29 @@ PVA_CLOSINGS = [
     "del server, shared",
 ]
 
+CA_NAMES = [
+    "repr(pv)",
+    "str(pv)",
+    "pv.pvname",
+    "pv.connected",
+    "repr(sub)",
+    "sub.name",
+    "assert provider.keys() == ['fork:y']",
+    "gc.collect()",
+]
+
+PVA_NAMES = [
+    "repr(shared)",
+    "repr(sub)",
+    "sub.name",
+    "repr(ctxt)",
+    "repr(server)",
+    "server.conf()",
+    "repr(value)",
+    "assert provider.keys() == ['fork:x']",
+    "gc.collect()",
+]
+
 
 def run(script, *args):
     p = subprocess.run([sys.executable, "-c", PARENT + script, *args], capture_output=True, text=True, timeout=60)
@@ -150,6 +173,23 @@ def test_child_closes_what_its_parent_has_open_over_ca(ioc):
 
 def test_child_closes_what_its_parent_has_open_over_pva():
     assert run(PVA + USE, "", *PVA_CLOSINGS) == outcomes(PVA_CLOSINGS, "done")
+
+
+def test_child_may_name_what_it_inherited_over_ca(ioc):
+    script = """
+provider = ca.server.StaticProvider()
+provider.add("fork:y", ca.server.SharedPV(initial=0.0))
+"""
+    assert run(CA + script + USE, ioc + "ai", *CA_NAMES) == outcomes(CA_NAMES, "done")
+
+
+def test_child_may_name_what_it_inherited_over_pva():
+    script = """
+provider = pva.server.StaticProvider()
+provider.add("fork:x", shared)
+value = ctxt.get("fork:x")
+"""
+    assert run(PVA + script + USE, "", *PVA_NAMES) == outcomes(PVA_NAMES, "done")
 
 
 def test_child_forked_before_repics_is_used_works_and_may_fork_as_well():

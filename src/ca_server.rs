@@ -540,20 +540,6 @@ impl CaProvider {
             None => false,
         }
     }
-
-    fn keys(&self) -> Vec<String> {
-        let Some(pvs) = self.pvs.here() else {
-            return Vec::new();
-        };
-        let mut names: Vec<String> = pvs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(n, _)| n.clone())
-            .collect();
-        names.sort();
-        names
-    }
 }
 
 // ---------------------------------------------------------------------------
