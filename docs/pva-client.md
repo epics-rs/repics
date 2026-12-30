@@ -215,8 +215,8 @@ Type(structure epics:nt/NTScalar:1.0
 )
 put from True account stevek value 2.5
 2.5 2.5
-RemoteError: remote error: Error: Put not supported
-remote error: Error: Put not supported
+RemoteError: Put not supported
+Put not supported
 [2.5 <name='demo:pva:x', severity=0, status=0>, 0 <name='demo:pva:ro', severity=0, status=0>]
 2.5 <name='demo:pva:x', severity=0, status=0> 0
 Value("", struct {

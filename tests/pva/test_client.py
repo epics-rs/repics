@@ -296,6 +296,14 @@ def test_rpc_without_an_argument(ctxt):
     assert ctxt.rpc(name("echo"), None).todict() == {}
 
 
+def test_a_refusal_is_the_servers_text_alone(ctxt):
+    with pytest.raises(PvaRemoteError) as rpc:
+        ctxt.rpc(name("refusing"), None)
+    with pytest.raises(PvaRemoteError) as put:
+        ctxt.put(name("refusing"), 1)
+    assert str(rpc.value) == str(put.value) == "not while it moves"
+
+
 def test_monitor(ctxt, p4p_pvs):
     _, pvs, _ = p4p_pvs
     got = []

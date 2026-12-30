@@ -63,6 +63,15 @@ class _Slow:
         threading.Timer(5.5, op.done).start()
 
 
+class _Refusing:
+    """Handler that raises, which refuses the operation with that text."""
+
+    def put(self, pv, op):
+        raise RuntimeError("not while it moves")
+
+    rpc = put
+
+
 @pytest.fixture(scope="session")
 def p4p_pvs():
     nt = NTScalar("d", display=True, control=True, valueAlarm=True)
@@ -95,6 +104,7 @@ def p4p_pvs():
         "command": SharedPV(handler=_Command(), nt=NTScalar("i"), initial=0),
         "echo": SharedPV(handler=_Echo(), nt=NTScalar("i"), initial=0),
         "slow": SharedPV(handler=_Slow(), nt=NTScalar("i"), initial=0),
+        "refusing": SharedPV(handler=_Refusing(), nt=NTScalar("i"), initial=0),
     }
     provider = StaticProvider("repics-test")
     for name, pv in pvs.items():

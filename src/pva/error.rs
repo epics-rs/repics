@@ -36,7 +36,12 @@ pub fn map_pva(e: RsPvaError) -> PyErr {
         // simply never answered within the deadline.
         RsPvaError::Timeout | RsPvaError::ChannelNotFound(_) => PvaTimeout::new_err(e.to_string()),
         RsPvaError::Disconnected => PvaDisconnected::new_err(e.to_string()),
-        RsPvaError::RemoteError(_) => PvaRemoteError::new_err(e.to_string()),
+        RsPvaError::RemoteError(ref status) => PvaRemoteError::new_err(
+            status
+                .message()
+                .filter(|m| !m.is_empty())
+                .map_or_else(|| e.to_string(), str::to_owned),
+        ),
         other => PvaError::new_err(other.to_string()),
     }
 }
