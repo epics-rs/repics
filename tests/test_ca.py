@@ -550,13 +550,16 @@ def test_subscription_pause_resume(ioc):
         sub.close()
 
 
-def test_connection_events_on_a_fresh_channel(ioc):
-    ch = repics.context().channel(ioc + "ai")
+def test_connection_events_on_a_fresh_channel(ioc2):
+    # events() starts at now: with the IOC up the channel may connect first.
+    ioc2.stop()
+    ch = repics.context().channel(ioc2.prefix + "calc")
     events = ch.events()
+    ioc2.start()
     try:
         # Rights, then connected, as C libca notifies: rsrv sends
         # ACCESS_RIGHTS ahead of the CREATE_CHAN reply.
-        ev = events.recv(timeout=2.0)
+        ev = events.recv(timeout=20.0)
         assert ev is not None and ev.kind == "access_rights" and ev.read and ev.write
         ev = events.recv(timeout=2.0)
         assert ev.kind == "connected"
