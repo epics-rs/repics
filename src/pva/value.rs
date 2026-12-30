@@ -14,7 +14,6 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::mem::discriminant;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use epics_pva_rs::proto::BitSet;
@@ -1471,10 +1470,8 @@ fn pick_union_variant(variants: &[(String, FieldDesc)], obj: &Bound<'_, PyAny>) 
     // A dict has no type to infer; it can only be a structure.
     let is_dict = obj.is_instance_of::<PyDict>();
     let wanted = if is_dict { None } else { infer_desc(obj)? };
-    if let Some(w @ FieldDesc::Structure { .. }) = &wanted
-        && let Some(i) = variants.iter().position(|(_, d)| d == w)
-    {
-        return Ok(i);
+    if let Some(w @ FieldDesc::Structure { .. }) = &wanted {
+        return member_for(variants, None, w);
     }
     let pred = |d: &FieldDesc| -> bool {
         match (&wanted, d) {
@@ -1494,7 +1491,6 @@ fn pick_union_variant(variants: &[(String, FieldDesc)], obj: &Bound<'_, PyAny>) 
                 matches!(st, ScalarType::Double | ScalarType::Float)
             }
             (Some(FieldDesc::ScalarArray(w)), FieldDesc::ScalarArray(st)) => w == st,
-            (Some(FieldDesc::Structure { .. }), FieldDesc::Structure { .. }) => true,
             _ => false,
         }
     };
@@ -1624,8 +1620,7 @@ fn child<'a>(
 }
 
 /// `field` as the object that assigns it to a field of type `to`. A bare
-/// value has lost its type, so a union could pick a narrower member for it;
-/// the member that `like_member` finds goes along by name.
+/// value has lost its type, so what goes into a union names its member.
 fn member_to_py(
     py: Python<'_>,
     to: &FieldDesc,
@@ -1640,20 +1635,29 @@ fn member_to_py(
                 selector, value, ..
             },
         ) => selected_to_py(py, to, variants, *selector, value),
+        (FieldDesc::Union { variants: to, .. }, _, PvField::Variant(v)) => {
+            into_union(py, to, None, v.desc.as_ref(), &v.value)
+        }
         (
             FieldDesc::UnionArray { variants: to, .. },
             FieldDesc::UnionArray { variants, .. },
             PvField::UnionArray(items),
-        ) => {
-            let out = items
-                .iter()
-                .map(|it| match it {
-                    Some(it) => selected_to_py(py, to, variants, it.selector, &it.value),
-                    None => Ok(py.None()),
-                })
-                .collect::<PyResult<Vec<_>>>()?;
-            out.into_py_any(py)
-        }
+        ) => items
+            .iter()
+            .map(|it| match it {
+                Some(it) => selected_to_py(py, to, variants, it.selector, &it.value),
+                None => Ok(py.None()),
+            })
+            .collect::<PyResult<Vec<_>>>()?
+            .into_py_any(py),
+        (FieldDesc::UnionArray { variants: to, .. }, _, PvField::VariantArray(items)) => items
+            .iter()
+            .map(|it| match it {
+                Some(v) => into_union(py, to, None, v.desc.as_ref(), &v.value),
+                None => Ok(py.None()),
+            })
+            .collect::<PyResult<Vec<_>>>()?
+            .into_py_any(py),
         _ => field_to_py(py, from, field),
     }
 }
@@ -1665,28 +1669,99 @@ fn selected_to_py(
     selector: i32,
     value: &PvField,
 ) -> PyResult<Py<PyAny>> {
-    let Some((name, d)) = usize::try_from(selector).ok().and_then(|i| from.get(i)) else {
+    let member = usize::try_from(selector).ok().and_then(|i| from.get(i));
+    let name = member.map(|(name, _)| name.as_str());
+    into_union(py, to, name, member.map(|(_, d)| d), value)
+}
+
+/// `value` of type `from`, held by a member `name` or by a variant, with the
+/// name of the member of `to` that takes it.
+fn into_union(
+    py: Python<'_>,
+    to: &[(String, FieldDesc)],
+    name: Option<&str>,
+    from: Option<&FieldDesc>,
+    value: &PvField,
+) -> PyResult<Py<PyAny>> {
+    let Some(from) = from else {
         return Ok(py.None());
     };
-    match like_member(to, name, d) {
-        Some((name, to)) => (name, member_to_py(py, to, d, value)?).into_py_any(py),
-        None => field_to_py(py, d, value),
+    let (name, to) = &to[member_for(to, name, from)?];
+    (name, member_to_py(py, to, from, value)?).into_py_any(py)
+}
+
+/// The member of a union for a value of type `from`: one of that type, else
+/// one that holds every value of it; of several the one called `name`, else
+/// the first.
+fn member_for(
+    members: &[(String, FieldDesc)],
+    name: Option<&str>,
+    from: &FieldDesc,
+) -> PyResult<usize> {
+    let find = |fits: fn(&FieldDesc, &FieldDesc) -> bool| {
+        let fitting = || {
+            members
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, d))| fits(d, from))
+        };
+        fitting()
+            .find(|(_, (n, _))| Some(n.as_str()) == name)
+            .or_else(|| fitting().next())
+            .map(|(i, _)| i)
+    };
+    find(|to, from| to == from)
+        .or_else(|| find(holds))
+        .ok_or_else(|| {
+            PyValueError::new_err(
+                "no union member has the type of the value or a wider one; \
+                 select one with (name, value)",
+            )
+        })
+}
+
+/// Whether a field of type `to` holds every value of type `from`. What a
+/// union holds is looked at when it is copied, by its own `member_for`.
+fn holds(to: &FieldDesc, from: &FieldDesc) -> bool {
+    use FieldDesc::*;
+    match (to, from) {
+        (Scalar(to), Scalar(from)) | (ScalarArray(to), ScalarArray(from)) => {
+            holds_scalar(*to, *from)
+        }
+        (Structure { fields: to, .. }, Structure { fields, .. })
+        | (StructureArray { fields: to, .. }, StructureArray { fields, .. }) => fields
+            .iter()
+            .all(|(name, from)| to.iter().any(|(n, to)| n == name && holds(to, from))),
+        (Union { .. }, Union { .. } | Variant)
+        | (UnionArray { .. }, UnionArray { .. } | VariantArray) => true,
+        _ => to == from,
     }
 }
 
-/// The member of a union for what member `name` of type `d` holds in another:
-/// one of that type, before all by that name; else a compound of that name.
-fn like_member<'a>(
-    members: &'a [(String, FieldDesc)],
-    name: &str,
-    d: &FieldDesc,
-) -> Option<&'a (String, FieldDesc)> {
-    let named = members.iter().find(|(n, _)| n == name);
-    let compound = !matches!(d, FieldDesc::Scalar(_) | FieldDesc::ScalarArray(_));
-    named
-        .filter(|(_, m)| m == d)
-        .or_else(|| members.iter().find(|(_, m)| m == d))
-        .or(named.filter(|(_, m)| compound && discriminant(m) == discriminant(d)))
+fn holds_scalar(to: ScalarType, from: ScalarType) -> bool {
+    use ScalarType::*;
+    /// The bits of an integer without its sign, and whether it has one.
+    fn integer(st: ScalarType) -> Option<(u32, bool)> {
+        Some(match st {
+            Byte => (7, true),
+            UByte => (8, false),
+            Short => (15, true),
+            UShort => (16, false),
+            Int => (31, true),
+            UInt => (32, false),
+            Long => (63, true),
+            ULong => (64, false),
+            _ => return None,
+        })
+    }
+    match (integer(from), to) {
+        (None, _) => to == from || (to, from) == (Double, Float),
+        (Some((bits, _)), Float) => bits <= f32::MANTISSA_DIGITS,
+        (Some((bits, _)), Double) => bits <= f64::MANTISSA_DIGITS,
+        (Some((bits, signed)), _) => {
+            integer(to).is_some_and(|(room, sign)| room >= bits && (sign || !signed))
+        }
+    }
 }
 
 /// A structure read from a Value.

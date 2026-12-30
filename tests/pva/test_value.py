@@ -603,6 +603,76 @@ def test_an_enum_takes_no_member_of_another_type(code, value):
         Value(_enum().type(), Value(Type([("value", code)]), {"value": value}))
 
 
+def _plain(value):
+    if isinstance(value, list):
+        return [_plain(v) for v in value]
+    return value.tolist() if isinstance(value, (np.ndarray, Value)) else value
+
+
+def _copied(code, value, target):
+    A = Value(Type([("d", ("S", None, [("u", code)]))]), {"d": {"u": value}})
+    B = Value(Type([("d", ("S", None, [("u", target)]))]))
+    B.d = A.d
+    return B
+
+
+_X, _NARROW = ("S", None, [("x", "l")]), ("S", None, [("x", "b")])
+_MORE = ("S", None, [("x", "l"), ("y", "s")])
+
+
+@pytest.mark.parametrize("code, value, members, name, read", [
+    ("i", np.int32(300), [("b", "b"), ("c", "l")], "c", 300),
+    ("i", np.int32(300), [("a", "b"), ("c", "H"), ("d", "d")], "d", 300.0),
+    ("B", np.uint8(200), [("b", "b"), ("c", "h")], "c", 200),
+    ("f", np.float32(0.5), [("b", "l"), ("c", "d")], "c", 0.5),
+    ("ai", np.array([300], "i4"), [("b", "ab"), ("c", "al")], "c", [300]),
+    ("aH", np.array([60000], "u2"), [("b", "ah"), ("c", "af")], "c", [60000.0]),
+    (_X, Value(Type(_X[2]), {"x": 300}), [("b", _NARROW), ("c", _MORE)], "c", [("x", 300), ("y", "")]),
+])
+def test_a_union_takes_a_copy_into_a_member_that_holds_it(code, value, members, name, read):
+    U, aU = ("U", None, members), ("aU", None, members)
+    B = _copied(("U", None, [("a", code)]), ("a", value), U)
+    assert f"union u.{name} " in str(B) and _plain(B.d.u) == read
+    assert _plain(_copied(("aU", None, [("a", code)]), [("a", value), None], aU).d.u) == [read, None]
+    assert _plain(_copied("v", value, U).d.u) == read
+    assert _plain(_copied("av", [value, None], aU).d.u) == [read, None]
+
+
+@pytest.mark.parametrize("code, value, members", [
+    ("l", 300, [("b", "b")]),
+    ("l", 300, [("a", "b"), ("i", "i"), ("L", "L"), ("d", "d"), ("s", "s")]),
+    ("L", 300, [("a", "l")]),
+    ("d", 0.5, [("a", "f"), ("l", "l")]),
+    ("al", [300], [("a", "ab"), ("l", "l")]),
+    ("s", "1", [("a", "i")]),
+    (_X, {"x": 300}, [("a", _NARROW)]),
+    (_MORE, {"x": 300}, [("a", _X)]),
+    (("aS", *_X[1:]), [{"x": 300}], [("a", ("aS", *_NARROW[1:]))]),
+    (("S", None, [("u", ("U", None, [("a", "l")]))]), {"u": ("a", 300)},
+     [("a", ("S", None, [("u", ("U", None, [("a", "b")]))]))]),
+])
+def test_a_union_takes_no_copy_when_every_member_is_narrower(code, value, members):
+    refused = pytest.raises(ValueError, match="no union member has the type of the value or a wider")
+    with refused:
+        _copied(("U", None, [("a", code)]), ("a", value), ("U", None, members))
+    with refused:
+        _copied(("aU", None, [("a", code)]), [("a", value)], ("aU", None, members))
+
+
+def test_a_union_copies_into_the_member_of_the_same_name_among_those_that_hold_it():
+    B = _copied(("U", None, [("a", "i")]), ("a", 300), ("U", None, [("c", "l"), ("a", "d")]))
+    assert "union u.a double = 300" in str(B)
+
+
+def test_a_structure_goes_into_the_union_member_that_holds_it():
+    V = Value(Type([("s", _X), ("n", ("U", None, [("a", _NARROW)])),
+                    ("u", ("U", None, [("a", _NARROW), ("b", _MORE)]))]), {"s": {"x": 300}})
+    V.u = V.s
+    assert "union u.b " in str(V) and V.u.todict() == {"x": 300, "y": ""}
+    with pytest.raises(ValueError, match="no union member has the type of the value or a wider"):
+        V.n = V.s
+
+
 def test_a_structure_that_did_not_change_is_passed_on_whole():
     T = Type([("value", "d"), ("alarm", ("S", None, [("severity", "i")]))])
     u = Value(T, {"value": 1, "alarm": {"severity": 2}})

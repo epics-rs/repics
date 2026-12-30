@@ -175,6 +175,11 @@ A monitor update marks what changed, so `{"alarm": u["alarm"]}` carries no
 severity if the alarm did not change in `u`. To pass a structure on whole,
 give `u["alarm"].todict()`, or call `u.mark()` before.
 
+A structure of a `Value`, and what a union or a variant holds in one, have a
+type. Copied into a union they go into the member of that type, or else into
+one that holds every value of it: an `i` into an `l` or a `d`, not into a `b`.
+Without such a member it is a `ValueError`; `(member_name, value)` converts.
+
 `select(field, selector=None)` selects union member `selector` of `field`
 (or unselects with `None`) without assigning a value.
 
