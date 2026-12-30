@@ -419,7 +419,7 @@ def test_fields_are_put_by_name_whatever_the_pv_is(nt, initial, put, member, sto
         assert np.array_equal(pv.current().raw[member], stored)
 
 
-@pytest.mark.parametrize("code", "?bBhHiIlLfd")
+@pytest.mark.parametrize("code", "?bBhHiIlLqQfd")
 def test_an_image_put_leaves_the_alarm_and_the_time_alone(code):
     nt = NTNDArray()
     held = nt.wrap(np.zeros((2, 2)), timestamp=17.0, severity=2)

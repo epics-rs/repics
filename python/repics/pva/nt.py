@@ -450,18 +450,19 @@ class NTTable(NTBase):
 class NTNDArray(NTBase):
     """``epics:nt/NTNDArray:1.0``: an N-dimensional array with attributes."""
 
-    _code2u = {
-        "?": "booleanValue",
-        "b": "byteValue",
-        "h": "shortValue",
-        "i": "intValue",
-        "l": "longValue",
-        "B": "ubyteValue",
-        "H": "ushortValue",
-        "I": "uintValue",
-        "L": "ulongValue",
-        "f": "floatValue",
-        "d": "doubleValue",
+    # by size: numpy's letter for a type is of another size on another system
+    _dtype2u = {
+        "b1": "booleanValue",
+        "i1": "byteValue",
+        "i2": "shortValue",
+        "i4": "intValue",
+        "i8": "longValue",
+        "u1": "ubyteValue",
+        "u2": "ushortValue",
+        "u4": "uintValue",
+        "u8": "ulongValue",
+        "f4": "floatValue",
+        "f8": "doubleValue",
     }
 
     _default_type = Type(
@@ -560,7 +561,7 @@ class NTNDArray(NTBase):
         V = Value(
             self.type,
             {
-                "value": (self._code2u[value.dtype.char], value.ravel()),
+                "value": (self._dtype2u[f"{value.dtype.kind}{value.dtype.itemsize}"], value.ravel()),
                 "compressedSize": size,
                 "uncompressedSize": size,
                 "uniqueId": 0,
