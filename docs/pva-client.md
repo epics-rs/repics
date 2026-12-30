@@ -78,6 +78,7 @@ aliases `TimeoutError`, `RemoteError` and `Disconnected` for those.
 | --- | --- |
 | a `Value` | its marked fields, as they are |
 | a dict | the current value is read on the put operation itself (`get=True`) or built from the type that operation reports (`get=False`), unmarked, then each `field: value` pair is assigned and marked. Dotted keys reach nested fields |
+| a function | as the dict case, but the function is called with that value and assigns the fields itself |
 | anything else | as the dict case, assigned through the NT helper for the structure id; for the default helpers that means the `value` field, and an `NTEnum` accepts a choice label |
 
 A put with nothing marked, `{}` for one, is sent and changes no field; the

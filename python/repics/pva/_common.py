@@ -110,7 +110,13 @@ class Wrapping:
         if isinstance(values, Value):
             return values
         V.unmark()
-        self.unwrapper.assign(V, values)
+        if callable(values):
+            values(V)
+        elif isinstance(values, dict):
+            for k, v in values.items():
+                V[k] = v
+        else:
+            self.unwrapper.assign(V, values)
         return V
 
 
