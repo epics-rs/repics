@@ -114,6 +114,7 @@ Differences a p4p program may notice:
 | Reads inside `Value` | scalar arrays are read-only numpy views of the wire buffer; string arrays are lists; nested structures are views; unions, variants and structure arrays give detached copies |
 | `Value.mark()` at the root | leaves `changedSet()` empty; `changed()` is `True` and `changedSet(expand=True)` lists every leaf |
 | Monitor `Finished` | delivered only when the server ends the subscription, never for a client-side `close()` |
+| asyncio `timeout=` | `get` and `put` end after 5 s unless told otherwise (`timeout=None` for no limit); `rpc` waits for its answer |
 | Monitor `queue` | blocking flavour only; the item pushed is `functools.partial(cb, value)` |
 | RPC handler `op` | the raw operation: `op.value()` is a `Value`, `op.done(value=)` needs a `Value` |
 | `Server.conf()` | seven keys; `EPICS_PVA_ADDR_LIST` is `127.0.0.1:<udp port>` for an isolated server |

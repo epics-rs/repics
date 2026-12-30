@@ -247,7 +247,7 @@ class StaticProvider:
         self._pvs.pop(name, None)
 
     def keys(self) -> list[str]:
-        return self._raw.keys()
+        return sorted(self._pvs)
 
     def __contains__(self, name: str) -> bool:
         return name in self._pvs

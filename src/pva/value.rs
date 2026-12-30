@@ -425,7 +425,8 @@ fn member_type_to_py(py: Python<'_>, d: &FieldDesc) -> PyResult<Py<PyAny>> {
 
 pub struct Root {
     pub desc: Arc<FieldDesc>,
-    pub field: PvField,
+    /// Shared with the reads that convert it; a write meanwhile copies it.
+    pub field: Arc<PvField>,
     pub marks: BitSet,
 }
 
@@ -466,7 +467,11 @@ pub struct Value {
 impl Value {
     pub fn from_parts(desc: Arc<FieldDesc>, field: PvField, marks: BitSet) -> Self {
         Value {
-            root: Arc::new(Mutex::new(Root { desc, field, marks })),
+            root: Arc::new(Mutex::new(Root {
+                desc,
+                field: Arc::new(field),
+                marks,
+            })),
             prefix: String::new(),
         }
     }
@@ -491,7 +496,7 @@ impl Value {
     /// `(desc, field, marks)` of the whole root. Refuses a sub-structure
     /// view, since callers use this to put or post the root.
     pub fn snapshot(&self) -> PyResult<(Arc<FieldDesc>, PvField, BitSet)> {
-        self.with_root(|g| (g.desc.clone(), g.field.clone(), g.marks.clone()))
+        self.with_root(|g| (g.desc.clone(), (*g.field).clone(), g.marks.clone()))
     }
 
     /// Run `f` on the whole root under its lock, cloning nothing. Refuses a
@@ -531,7 +536,7 @@ impl Value {
         convert(py, sub, &[], bit, obj, &mut changes)?;
         let mut g = self.lock();
         let root = &mut *g;
-        let target = field_at_mut(&mut root.field, path).ok_or_else(&missing)?;
+        let target = field_at_mut(Arc::make_mut(&mut root.field), path).ok_or_else(&missing)?;
         for c in changes {
             *member_mut(target, c.names).ok_or_else(&missing)? = c.field;
             root.marks.set(c.bit);
@@ -539,11 +544,11 @@ impl Value {
         Ok(())
     }
 
-    /// The root's descriptor and a copy of the field at `path` (arrays are
-    /// shared), to be converted once the lock is dropped.
-    fn copy_at(&self, path: &str) -> Option<(Arc<FieldDesc>, PvField)> {
+    /// The root's descriptor and value, to be converted once the lock is
+    /// dropped.
+    fn share(&self) -> (Arc<FieldDesc>, Arc<PvField>) {
         let g = self.lock();
-        Some((g.desc.clone(), field_at(&g.field, path)?.clone()))
+        (g.desc.clone(), g.field.clone())
     }
 
     fn full(&self, key: &str) -> String {
@@ -560,13 +565,12 @@ impl Value {
     fn item(&self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
         let path = self.full(key);
         let missing = || PyKeyError::new_err(format!("no such member field {key:?}"));
-        let desc = self.lock().desc.clone();
+        let (desc, root) = self.share();
         let sub = desc_at(&desc, &path).ok_or_else(missing)?;
         if matches!(sub, FieldDesc::Structure { .. }) {
             return self.view(path).into_py_any(py);
         }
-        let (_, field) = self.copy_at(&path).ok_or_else(missing)?;
-        field_to_py(py, sub, &field)
+        field_to_py(py, sub, field_at(&root, &path).ok_or_else(missing)?)
     }
 }
 
@@ -829,7 +833,7 @@ impl Value {
                 "no such union field {field:?}"
             )));
         };
-        let target = field_at_mut(&mut root.field, &path)
+        let target = field_at_mut(Arc::make_mut(&mut root.field), &path)
             .ok_or_else(|| PyKeyError::new_err(format!("no such union field {field:?}")))?;
         *target = match selector {
             None => PvField::Union {
@@ -860,8 +864,9 @@ impl Value {
     #[pyo3(signature = (fields=None))]
     fn todict(&self, py: Python<'_>, fields: Option<Vec<String>>) -> PyResult<Py<PyAny>> {
         let vanished = || PyKeyError::new_err("view path vanished");
-        let (desc, field) = self.copy_at(&self.prefix).ok_or_else(vanished)?;
+        let (desc, root) = self.share();
         let desc = desc_at(&desc, &self.prefix).ok_or_else(vanished)?;
+        let field = field_at(&root, &self.prefix).ok_or_else(vanished)?;
         let FieldDesc::Structure {
             fields: members, ..
         } = desc
@@ -888,11 +893,11 @@ impl Value {
     /// A list of `(name, value)` pairs; nested structures become lists.
     fn tolist(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let vanished = || PyKeyError::new_err("view path vanished");
-        let (desc, field) = self.copy_at(&self.prefix).ok_or_else(vanished)?;
+        let (desc, root) = self.share();
         struct_to_list(
             py,
             desc_at(&desc, &self.prefix).ok_or_else(vanished)?,
-            &field,
+            field_at(&root, &self.prefix).ok_or_else(vanished)?,
         )
     }
 
@@ -1246,7 +1251,7 @@ fn to_arc<T: Element + Copy + Send + Sync>(
     dtype: &str,
 ) -> PyResult<PvArray<T>> {
     let a = numpy_1d::<T>(py, obj, dtype)?;
-    Ok(a.as_slice()?.to_vec().into())
+    Ok(crate::value::numpy_items(&a)?.into())
 }
 
 pub fn py_to_array(

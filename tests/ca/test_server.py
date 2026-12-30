@@ -8,6 +8,8 @@ context is reset on teardown so the softioc-backed CA tests are unaffected.
 
 from __future__ import annotations
 
+import asyncio
+import os
 import subprocess
 import sys
 import threading
@@ -19,6 +21,7 @@ import pytest
 from repics import ca
 from repics import _context as ctxmod
 from repics.ca.server import Handler, Server, SharedPV, StaticProvider
+from repics.ca.server import asyncio as aio
 
 P = f"repics-ca-srv-{__import__('os').getpid()}:"
 
@@ -110,6 +113,13 @@ def test_get_string(client):
 def test_get_array(client):
     a = client.caget(P + "array", count=-1)
     np.testing.assert_array_equal(np.asarray(a, dtype="f8"), np.arange(5, dtype="f8"))
+
+
+def test_an_array_may_lie_anyhow_in_memory():
+    packed = np.frombuffer(b"\0" + np.arange(5, dtype="i4").tobytes(), "<i4", offset=1)
+    assert not packed.flags.aligned
+    for data in packed, np.arange(10, dtype="i4")[::2]:
+        np.testing.assert_array_equal(SharedPV(initial=data).current(), data)
 
 
 def test_put_through_handler(client, served):
@@ -206,3 +216,37 @@ with Server(providers=[provider], isolate=True):
 def test_close_and_open_while_another_thread_posts():
     # A deadlock stops the whole interpreter, so it is watched from outside.
     subprocess.run([sys.executable, "-c", _CLOSE_WHILE_POSTING], timeout=120, check=True)
+
+
+_PUT = """
+import sys
+from repics.ca import caput, connect
+connect(sys.argv[1], timeout=30)
+try:
+    caput(sys.argv[1], 2, wait=True, timeout=5)
+except Exception as e:
+    print(type(e).__name__, e)
+"""
+
+
+def test_asyncio_server_that_is_idle_fails_put_without_done(linger):
+    # The client is a process of its own, so nothing here calls into repics
+    # after the handler: the operation has to go by itself.
+    async def main():
+        linger(asyncio.get_running_loop())
+        pv = aio.SharedPV(initial=1)
+
+        @pv.put
+        async def onput(pv, op):
+            pass
+
+        with Server(providers=[{P + "idle": pv}], isolate=True) as S:
+            client = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", _PUT, P + "idle",
+                stdout=subprocess.PIPE, env=os.environ | S.conf(),
+            )
+            out, _ = await client.communicate()
+        pv.stop()
+        assert out.startswith(b"CaError") and b"write request failed" in out
+
+    asyncio.run(main())

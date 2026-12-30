@@ -45,7 +45,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::error::{PvaError, map_pva};
 use super::value::{Type, Value};
-use crate::runtime::{block_on, into_py_future};
+use crate::runtime::{Held, block_on, close_on, into_py_future, runtime};
 
 /// Credentials for the trait's context-free entry points (`put_value`,
 /// `rpc`), which the wire layer never uses.
@@ -92,13 +92,14 @@ pub struct ServerOperation {
     peer: SocketAddr,
     creds: Arc<ClientCredentials>,
     pv_request: Option<Arc<PvField>>,
-    reply: Mutex<Option<oneshot::Sender<OpReply>>>,
+    reply: Held<Mutex<Option<oneshot::Sender<OpReply>>>>,
 }
 
 impl ServerOperation {
     fn finish(&self, reply: OpReply) -> PyResult<()> {
         let tx = self
             .reply
+            .get()?
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
@@ -191,10 +192,10 @@ struct Event {
 /// The channel a Python drain loop pulls server events from.
 #[pyclass(name = "PvaWorkQueue", module = "repics._repics", frozen)]
 pub struct PvaWorkQueue {
-    tx: mpsc::UnboundedSender<Event>,
+    tx: Held<mpsc::UnboundedSender<Event>>,
     /// Behind an `Arc` so `recv_async` can move it into a `'static` future.
-    rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Event>>>,
-    stopped: CancellationToken,
+    rx: Held<Receiver>,
+    stopped: Held<CancellationToken>,
 }
 
 type Receiver = Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Event>>>;
@@ -228,27 +229,30 @@ fn event_to_py(py: Python<'_>, ev: Event) -> PyResult<PyEvent> {
 #[pymethods]
 impl PvaWorkQueue {
     #[new]
-    fn new() -> Self {
+    fn new(py: Python<'_>) -> PyResult<Self> {
+        runtime(py)?;
         let (tx, rx) = mpsc::unbounded_channel();
-        PvaWorkQueue {
-            tx,
-            rx: Arc::new(tokio::sync::Mutex::new(rx)),
-            stopped: CancellationToken::new(),
-        }
+        Ok(PvaWorkQueue {
+            tx: Held::new(tx),
+            rx: Held::new(Arc::new(tokio::sync::Mutex::new(rx))),
+            stopped: Held::new(CancellationToken::new()),
+        })
     }
 
     /// Block (GIL released) for the next event: `(token, kind, op)` where
     /// `kind` is `"put"`, `"rpc"`, `"first"` or `"last"`. `None` once
     /// `stop()` was called.
     fn recv(&self, py: Python<'_>) -> PyResult<Option<PyEvent>> {
-        let ev = block_on(py, Self::do_recv(self.rx.clone(), self.stopped.clone()));
+        let rx = self.rx.get()?.clone();
+        let stopped = self.stopped.get()?.clone();
+        let ev = block_on(py, async { Ok(Self::do_recv(rx, stopped).await) })?;
         ev.map(|ev| event_to_py(py, ev)).transpose()
     }
 
     /// `recv` as an awaitable.
     fn recv_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let rx = self.rx.clone();
-        let stopped = self.stopped.clone();
+        let rx = self.rx.get()?.clone();
+        let stopped = self.stopped.get()?.clone();
         into_py_future(py, async move {
             let ev = Self::do_recv(rx, stopped).await;
             Python::attach(|py| ev.map(|ev| event_to_py(py, ev)).transpose())
@@ -258,7 +262,9 @@ impl PvaWorkQueue {
     /// Wake the drain loop with `None`; later events are dropped, which
     /// fails their operations at the client.
     fn stop(&self) {
-        self.stopped.cancel();
+        if let Some(stopped) = self.stopped.here() {
+            stopped.cancel();
+        }
     }
 }
 
@@ -414,9 +420,9 @@ impl PvEntry {
         Some((initial, ring))
     }
 
-    async fn run_op(&self, kind: OpKind, op: ServerOperation) -> Result<RpcReply, OpError> {
+    async fn run_op(&self, kind: OpKind, mut op: ServerOperation) -> Result<RpcReply, OpError> {
         let (tx, rx) = oneshot::channel();
-        *op.reply.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        op.reply = Held::new(Mutex::new(Some(tx)));
         self.send(match kind {
             OpKind::Put => EventKind::Put(op),
             OpKind::Rpc => EventKind::Rpc(op),
@@ -528,7 +534,7 @@ impl ChannelSource for PySource {
                 peer: SocketAddr::from(([0, 0, 0, 0], 0)),
                 creds: no_creds(),
                 pv_request: None,
-                reply: Mutex::new(None),
+                reply: Held::new(Mutex::new(None)),
             };
             entry.run_op(OpKind::Put, op).await.map(|_| ())
         }
@@ -567,7 +573,7 @@ impl ChannelSource for PySource {
                 peer: ctx.peer,
                 creds: ctx.creds.clone(),
                 pv_request: ctx.pv_request.clone(),
-                reply: Mutex::new(None),
+                reply: Held::new(Mutex::new(None)),
             };
             entry.run_op(OpKind::Put, op).await.map(|_| ())
         }
@@ -643,7 +649,7 @@ impl ChannelSource for PySource {
                 peer: SocketAddr::from(([0, 0, 0, 0], 0)),
                 creds: no_creds(),
                 pv_request: None,
-                reply: Mutex::new(None),
+                reply: Held::new(Mutex::new(None)),
             };
             entry.run_op(OpKind::Rpc, op).await
         }
@@ -681,7 +687,7 @@ impl ChannelSource for PySource {
                 peer: ctx.peer,
                 creds: ctx.creds.clone(),
                 pv_request: ctx.pv_request.clone(),
-                reply: Mutex::new(None),
+                reply: Held::new(Mutex::new(None)),
             };
             entry.run_op(OpKind::Rpc, op).await
         }
@@ -740,7 +746,7 @@ impl ChannelSource for PySource {
 /// The Rust half of `repics.pva.server.SharedPV`.
 #[pyclass(name = "PvaSharedPV", module = "repics._repics", frozen)]
 pub struct PvaSharedPV {
-    entry: Arc<PvEntry>,
+    entry: Held<Arc<PvEntry>>,
 }
 
 #[pymethods]
@@ -748,7 +754,8 @@ impl PvaSharedPV {
     /// `queue` receives this PV's operations and connect events, each
     /// tagged with `token` (Python passes a weakref to its `SharedPV`).
     #[new]
-    fn new(queue: &PvaWorkQueue, token: Py<PyAny>) -> Self {
+    fn new(queue: &PvaWorkQueue, token: Py<PyAny>) -> PyResult<Self> {
+        let events = queue.tx.get()?.clone();
         let pv = SharedPV::new();
         // PUT never reaches this handler — `PySource::put_delta_checked`
         // routes to Python first — but installing one is what makes the
@@ -761,7 +768,7 @@ impl PvaSharedPV {
                 marks: BitSet::new(),
                 opened: None,
             }),
-            events: queue.tx.clone(),
+            events,
             token: Arc::new(token),
         });
         let first = Arc::downgrade(&entry);
@@ -776,47 +783,56 @@ impl PvaSharedPV {
                 let _ = e.send(EventKind::LastDisconnect);
             }
         });
-        PvaSharedPV { entry }
+        Ok(PvaSharedPV {
+            entry: Held::new(entry),
+        })
     }
 
     /// Declare the type and initial value; clients may connect afterwards.
     fn open(&self, value: &Value) -> PyResult<()> {
         let (desc, field, marks) = value.snapshot()?;
-        self.entry.open(desc, field, marks)
+        self.entry.get()?.open(desc, field, marks)
     }
 
     /// Drop the value and force-disconnect every client.
     fn close(&self) {
-        self.entry.close();
+        if let Some(entry) = self.entry.here() {
+            entry.close();
+        }
     }
 
     #[pyo3(name = "isOpen")]
     fn is_open(&self) -> bool {
-        self.entry.pv.is_open()
+        self.entry.here().is_some_and(|entry| entry.pv.is_open())
     }
 
     /// Apply the marked fields of `value` and deliver them to every
     /// subscriber. An unmarked Value is a no-op, as in p4p.
     fn post(&self, py: Python<'_>, value: &Value) -> PyResult<()> {
+        let entry = self.entry.get()?;
         // Store-and-deliver touches no Python object, so run it without
         // the GIL: a thread posting in a loop then hands the interpreter
         // to the handler threads and in-process client callbacks on every
         // post instead of once per switch interval (p4p does the same).
-        py.detach(|| self.entry.post(value))
+        py.detach(|| entry.post(value))
     }
 
     /// The current value carrying the open value's marks and every
     /// post's since (p4p `current()`), or `None` while closed.
-    fn current(&self) -> Option<Value> {
-        let state = self.entry.lock_state();
-        let desc = state.opened.clone()?;
-        let field = self.entry.pv.current()?;
-        Some(Value::from_parts(desc, field, state.marks.clone()))
+    fn current(&self) -> PyResult<Option<Value>> {
+        let entry = self.entry.get()?;
+        let state = entry.lock_state();
+        Ok(state
+            .opened
+            .clone()
+            .zip(entry.pv.current())
+            .map(|(desc, field)| Value::from_parts(desc, field, state.marks.clone())))
     }
 
     /// The opened type, or `None` while closed.
-    fn r#type(&self) -> Option<Type> {
-        self.entry.lock_state().opened.clone().map(Type::from_desc)
+    fn r#type(&self) -> PyResult<Option<Type>> {
+        let opened = self.entry.get()?.lock_state().opened.clone();
+        Ok(opened.map(Type::from_desc))
     }
 }
 
@@ -828,7 +844,7 @@ impl PvaSharedPV {
 #[pyclass(name = "PvaProvider", module = "repics._repics", frozen)]
 pub struct PvaProvider {
     name: String,
-    source: Arc<PySource>,
+    source: Held<Arc<PySource>>,
 }
 
 #[pymethods]
@@ -837,11 +853,11 @@ impl PvaProvider {
     fn new(name: String) -> Self {
         PvaProvider {
             name,
-            source: Arc::new(PySource {
+            source: Held::new(Arc::new(PySource {
                 inner: SharedSource::new(),
                 entries: Mutex::new(HashMap::new()),
                 attached: Mutex::new(HashMap::new()),
-            }),
+            })),
         }
     }
 
@@ -850,45 +866,32 @@ impl PvaProvider {
     }
 
     fn add(&self, name: String, pv: &PvaSharedPV) -> PyResult<()> {
-        let mut entries = self
-            .source
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let source = self.source.get()?;
+        let entry = pv.entry.get()?;
+        let mut entries = source.entries.lock().unwrap_or_else(|e| e.into_inner());
         if entries.contains_key(&name) {
             return Err(PyValueError::new_err(format!("PV {name:?} already added")));
         }
-        self.source
+        source
             .inner
-            .try_add(name.clone(), pv.entry.pv.clone())
+            .try_add(name.clone(), entry.pv.clone())
             .map_err(|e| PyValueError::new_err(format!("PV {:?} already added", e.0)))?;
-        entries.insert(name, pv.entry.clone());
+        entries.insert(name, entry.clone());
         Ok(())
     }
 
     fn remove(&self, name: &str) -> bool {
-        let removed = self
-            .source
+        let Some(source) = self.source.here() else {
+            return false;
+        };
+        let removed = source
             .entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(name)
             .is_some();
-        self.source.inner.remove(name);
+        source.inner.remove(name);
         removed
-    }
-
-    fn keys(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .source
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .cloned()
-            .collect();
-        names.sort();
-        names
     }
 }
 
@@ -957,7 +960,7 @@ fn configure(mut c: PvaServerConfig, conf: &HashMap<String, String>) -> PyResult
 /// A running pvAccess server over one or more providers.
 #[pyclass(name = "PvaServer", module = "repics._repics", frozen)]
 pub struct PvaServer {
-    inner: Mutex<Option<RsServer>>,
+    inner: Held<Mutex<Option<RsServer>>>,
     tcp: SocketAddr,
     udp_port: u16,
     addr: IpAddr,
@@ -979,7 +982,7 @@ impl PvaServer {
     ) -> PyResult<Self> {
         let composite = CompositeSource::new();
         for (p, order) in &providers {
-            let source: DynSource = p.source.clone();
+            let source: DynSource = p.source.get()?.clone();
             composite
                 .add_source(&p.name, source, *order)
                 .map_err(PyValueError::new_err)?;
@@ -1001,8 +1004,8 @@ impl PvaServer {
                 None => RsServer::isolated(composite),
                 Some(c) => RsServer::start(composite, c),
             }
-        })
-        .map_err(map_pva)?;
+            .map_err(map_pva)
+        })?;
         let tcp = server.tcp_addr();
         let cfg = server.config();
         let udp_port = cfg.udp_port;
@@ -1021,7 +1024,7 @@ impl PvaServer {
             cfg.bind_ip
         };
         Ok(PvaServer {
-            inner: Mutex::new(Some(server)),
+            inner: Held::new(Mutex::new(Some(server))),
             tcp,
             udp_port,
             addr,
@@ -1030,9 +1033,12 @@ impl PvaServer {
 
     /// Stop serving and disconnect every client. Idempotent.
     fn stop(&self, py: Python<'_>) {
-        let server = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(inner) = self.inner.here() else {
+            return;
+        };
+        let server = inner.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(s) = server {
-            block_on(py, async move {
+            close_on(py, async move {
                 s.stop();
                 drop(s);
             });
@@ -1041,9 +1047,8 @@ impl PvaServer {
 
     fn running(&self) -> bool {
         self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+            .here()
+            .is_some_and(|s| s.lock().unwrap_or_else(|e| e.into_inner()).is_some())
     }
 
     fn tcp_port(&self) -> u16 {

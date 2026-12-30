@@ -33,12 +33,13 @@ use epics_ca_rs::server::CaServer as RsServer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{CaError, map_ca, map_ca_write};
-use crate::runtime::{block_on, into_py_future, runtime};
+use crate::runtime::{Held, block_on, close_on, into_py_future, runtime};
 use crate::value::{self, PutRequest};
 
 /// Convert a Python value into the `EpicsValue` a served PV stores. A `str`
@@ -74,7 +75,7 @@ pub struct CaServerOperation {
     name: String,
     value: EpicsValue,
     ctx: WriteContext,
-    reply: Mutex<Reply>,
+    reply: Held<Mutex<Reply>>,
 }
 
 #[pymethods]
@@ -115,7 +116,7 @@ impl CaServerOperation {
     #[pyo3(signature = (error=None))]
     fn done(&self, error: Option<String>) -> PyResult<()> {
         let reply = std::mem::replace(
-            &mut *self.reply.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *self.reply.get()?.lock().unwrap_or_else(|e| e.into_inner()),
             Reply::Done,
         );
         match reply {
@@ -149,10 +150,10 @@ struct Event {
 /// The channel a Python drain loop pulls server PUTs from.
 #[pyclass(name = "CaWorkQueue", module = "repics._repics", frozen)]
 pub struct CaWorkQueue {
-    tx: mpsc::UnboundedSender<Event>,
+    tx: Held<mpsc::UnboundedSender<Event>>,
     /// Behind an `Arc` so `recv_async` can move it into a `'static` future.
-    rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Event>>>,
-    stopped: CancellationToken,
+    rx: Held<Receiver>,
+    stopped: Held<CancellationToken>,
 }
 
 type Receiver = Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<Event>>>;
@@ -183,26 +184,29 @@ fn event_to_py(py: Python<'_>, ev: Event) -> PyResult<PyEvent> {
 #[pymethods]
 impl CaWorkQueue {
     #[new]
-    fn new() -> Self {
+    fn new(py: Python<'_>) -> PyResult<Self> {
+        runtime(py)?;
         let (tx, rx) = mpsc::unbounded_channel();
-        CaWorkQueue {
-            tx,
-            rx: Arc::new(tokio::sync::Mutex::new(rx)),
-            stopped: CancellationToken::new(),
-        }
+        Ok(CaWorkQueue {
+            tx: Held::new(tx),
+            rx: Held::new(Arc::new(tokio::sync::Mutex::new(rx))),
+            stopped: Held::new(CancellationToken::new()),
+        })
     }
 
     /// Block (GIL released) for the next event: `(token, "put", op)`. `None`
     /// once `stop()` was called.
     fn recv(&self, py: Python<'_>) -> PyResult<Option<PyEvent>> {
-        let ev = block_on(py, Self::do_recv(self.rx.clone(), self.stopped.clone()));
+        let rx = self.rx.get()?.clone();
+        let stopped = self.stopped.get()?.clone();
+        let ev = block_on(py, async { Ok(Self::do_recv(rx, stopped).await) })?;
         ev.map(|ev| event_to_py(py, ev)).transpose()
     }
 
     /// `recv` as an awaitable.
     fn recv_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let rx = self.rx.clone();
-        let stopped = self.stopped.clone();
+        let rx = self.rx.get()?.clone();
+        let stopped = self.stopped.get()?.clone();
         into_py_future(py, async move {
             let ev = Self::do_recv(rx, stopped).await;
             Python::attach(|py| ev.map(|ev| event_to_py(py, ev)).transpose())
@@ -212,7 +216,9 @@ impl CaWorkQueue {
     /// Wake the drain loop with `None`; later events are dropped, which fails
     /// their operations at the client.
     fn stop(&self) {
-        self.stopped.cancel();
+        if let Some(stopped) = self.stopped.here() {
+            stopped.cancel();
+        }
     }
 }
 
@@ -225,6 +231,7 @@ impl CaWorkQueue {
 /// it while the server runs.
 #[derive(Clone)]
 struct Registration {
+    rt: &'static Runtime,
     db: Arc<PvDatabase>,
     name: String,
 }
@@ -271,18 +278,15 @@ impl CaPvEntry {
         self.reg.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Create the PV in `db` with its write hook and return the live cell.
-    fn install(
-        &self,
-        db: &Arc<PvDatabase>,
-        name: &str,
-        value: EpicsValue,
-    ) -> PyResult<Arc<ProcessVariable>> {
-        runtime().block_on(async {
-            db.add_pv_with_hook(name, value, self.hook.clone())
+    /// Create the PV under `reg` with its write hook and return the live cell.
+    fn install(&self, reg: &Registration, value: EpicsValue) -> PyResult<Arc<ProcessVariable>> {
+        reg.rt.block_on(async {
+            reg.db
+                .add_pv_with_hook(&reg.name, value, self.hook.clone())
                 .await
                 .map_err(map_ca_write)?;
-            db.find_pv(name)
+            reg.db
+                .find_pv(&reg.name)
                 .ok_or_else(|| CaError::new_err(("registered PV not found", 0u32)))
         })
     }
@@ -296,7 +300,7 @@ impl CaPvEntry {
                     return Ok(());
                 }
                 // Adopted but currently closed: re-create the cell in the database.
-                (_, Some(reg)) => ValueState::Serving(self.install(&reg.db, &reg.name, value)?),
+                (_, Some(reg)) => ValueState::Serving(self.install(&reg, value)?),
                 // Not yet adopted: retain the value until the server picks it up.
                 (_, None) => ValueState::Detached(value),
             };
@@ -324,7 +328,7 @@ impl CaPvEntry {
             if matches!(st, ValueState::Serving(_))
                 && let Some(reg) = self.registration()
             {
-                runtime().block_on(reg.db.remove_simple_pv(&reg.name));
+                reg.rt.block_on(reg.db.remove_simple_pv(&reg.name));
             }
             *st = ValueState::Closed;
         });
@@ -345,27 +349,26 @@ impl CaPvEntry {
     /// Adopt this PV into a starting server's database under `name`. The PV
     /// must have been opened (it carries a value); a never-opened PV is an
     /// error, as a CA channel cannot be served without one.
-    fn adopt(&self, py: Python<'_>, db: &Arc<PvDatabase>, name: &str) -> PyResult<()> {
+    fn adopt(&self, py: Python<'_>, reg: Registration) -> PyResult<()> {
         self.with_state(py, |st| {
             let value = match st {
                 ValueState::Detached(v) => v.clone(),
                 ValueState::Serving(_) => {
                     return Err(PyValueError::new_err(format!(
-                        "PV {name:?} is already served"
+                        "PV {:?} is already served",
+                        reg.name
                     )));
                 }
                 ValueState::Closed => {
                     return Err(PyValueError::new_err(format!(
-                        "PV {name:?} was never opened"
+                        "PV {:?} was never opened",
+                        reg.name
                     )));
                 }
             };
-            let pv = self.install(db, name, value)?;
-            let _ = self.name.set(name.to_string());
-            *self.reg.lock().unwrap_or_else(|e| e.into_inner()) = Some(Registration {
-                db: db.clone(),
-                name: name.to_string(),
-            });
+            let pv = self.install(&reg, value)?;
+            let _ = self.name.set(reg.name.clone());
+            *self.reg.lock().unwrap_or_else(|e| e.into_inner()) = Some(reg);
             *st = ValueState::Serving(pv);
             Ok(())
         })
@@ -396,7 +399,7 @@ fn make_hook(
                     name: name.get().cloned().unwrap_or_default(),
                     value,
                     ctx,
-                    reply: Mutex::new(done.map_or(Reply::Plain, Reply::Notify)),
+                    reply: Held::new(Mutex::new(done.map_or(Reply::Plain, Reply::Notify))),
                 };
                 events
                     .send(Event {
@@ -418,7 +421,7 @@ fn make_hook(
 /// The Rust half of `repics.ca.server.SharedPV`.
 #[pyclass(name = "CaSharedPV", module = "repics._repics", frozen)]
 pub struct CaSharedPV {
-    entry: Arc<CaPvEntry>,
+    entry: Held<Arc<CaPvEntry>>,
 }
 
 #[pymethods]
@@ -426,44 +429,46 @@ impl CaSharedPV {
     /// `queue` receives this PV's PUTs, each tagged with `token` (Python
     /// passes a weakref to its `SharedPV`).
     #[new]
-    fn new(queue: &CaWorkQueue, token: Py<PyAny>) -> Self {
+    fn new(queue: &CaWorkQueue, token: Py<PyAny>) -> PyResult<Self> {
         let name = Arc::new(OnceLock::new());
-        let hook = make_hook(queue.tx.clone(), Arc::new(token), name.clone());
-        CaSharedPV {
-            entry: Arc::new(CaPvEntry {
+        let hook = make_hook(queue.tx.get()?.clone(), Arc::new(token), name.clone());
+        Ok(CaSharedPV {
+            entry: Held::new(Arc::new(CaPvEntry {
                 state: Mutex::new(ValueState::Closed),
                 reg: Mutex::new(None),
                 name,
                 hook,
-            }),
-        }
+            })),
+        })
     }
 
     /// Declare the value; a running server serves it at once.
     fn open(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let v = py_to_value(value)?;
-        self.entry.open(py, v)
+        self.entry.get()?.open(py, v)
     }
 
     /// Update the value and deliver it to every monitor.
     fn post(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let v = py_to_value(value)?;
-        self.entry.post(py, v)
+        self.entry.get()?.post(py, v)
     }
 
     /// Stop serving and disconnect every client.
     fn close(&self, py: Python<'_>) {
-        self.entry.close(py);
+        if let Some(entry) = self.entry.here() {
+            entry.close(py);
+        }
     }
 
     #[pyo3(name = "isOpen")]
     fn is_open(&self, py: Python<'_>) -> bool {
-        self.entry.is_open(py)
+        self.entry.here().is_some_and(|entry| entry.is_open(py))
     }
 
     /// The current value, or `None` while closed.
     fn current(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        match self.entry.current(py) {
+        match self.entry.get()?.current(py) {
             Some(v) => Ok(Some(value::to_py(py, v)?)),
             None => Ok(None),
         }
@@ -474,18 +479,21 @@ impl CaSharedPV {
 // CaProvider
 // ---------------------------------------------------------------------------
 
+type Entries = Vec<(String, Arc<CaPvEntry>)>;
+
 /// A named, ordered table of PVs (p4p `StaticProvider`). CA serves one flat
 /// database, so the name is informational; the PVs of every provider are
 /// merged into the server's database at start.
 #[pyclass(name = "CaProvider", module = "repics._repics", frozen)]
 pub struct CaProvider {
     name: String,
-    pvs: Mutex<Vec<(String, Arc<CaPvEntry>)>>,
+    pvs: Held<Mutex<Entries>>,
 }
 
 impl CaProvider {
-    fn entries(&self) -> Vec<(String, Arc<CaPvEntry>)> {
-        self.pvs.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    fn entries(&self) -> PyResult<Entries> {
+        let pvs = self.pvs.get()?.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(pvs.clone())
     }
 }
 
@@ -495,7 +503,7 @@ impl CaProvider {
     fn new(name: String) -> Self {
         CaProvider {
             name,
-            pvs: Mutex::new(Vec::new()),
+            pvs: Held::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -504,19 +512,22 @@ impl CaProvider {
     }
 
     fn add(&self, name: String, pv: &CaSharedPV) -> PyResult<()> {
-        let mut pvs = self.pvs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pvs = self.pvs.get()?.lock().unwrap_or_else(|e| e.into_inner());
         if pvs.iter().any(|(n, _)| n == &name) {
             return Err(PyValueError::new_err(format!("PV {name:?} already added")));
         }
-        pvs.push((name, pv.entry.clone()));
+        pvs.push((name, pv.entry.get()?.clone()));
         Ok(())
     }
 
     /// Remove a PV. If the server is running it is also removed from the
     /// database (its clients disconnect).
     fn remove(&self, py: Python<'_>, name: &str) -> bool {
+        let Some(pvs) = self.pvs.here() else {
+            return false;
+        };
         let entry = {
-            let mut pvs = self.pvs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pvs = pvs.lock().unwrap_or_else(|e| e.into_inner());
             pvs.iter()
                 .position(|(n, _)| n == name)
                 .map(|i| pvs.remove(i).1)
@@ -528,18 +539,6 @@ impl CaProvider {
             }
             None => false,
         }
-    }
-
-    fn keys(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .pvs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(n, _)| n.clone())
-            .collect();
-        names.sort();
-        names
     }
 }
 
@@ -587,7 +586,7 @@ struct ServerState {
 /// A running Channel Access server over one or more providers.
 #[pyclass(name = "CaServer", module = "repics._repics", frozen)]
 pub struct CaServer {
-    inner: Mutex<Option<ServerState>>,
+    inner: Held<Mutex<Option<ServerState>>>,
     tcp_port: u16,
     udp_port: u16,
     addr: IpAddr,
@@ -606,28 +605,33 @@ impl CaServer {
         useenv: bool,
         isolate: bool,
     ) -> PyResult<Self> {
+        let rt = runtime(py)?;
         let db = Arc::new(PvDatabase::new());
         for p in &providers {
-            for (name, entry) in p.entries() {
-                entry.adopt(py, &db, &name)?;
+            for (name, entry) in p.entries()? {
+                let db = db.clone();
+                entry.adopt(py, Registration { rt, db, name })?;
             }
         }
         let port = resolve_port(&conf, useenv, isolate);
-        let server = block_on(py, RsServer::from_parts(db.clone(), port, None, None, None))
-            .map_err(map_ca)?;
+        let server = block_on(py, async {
+            RsServer::from_parts(db.clone(), port, None, None, None)
+                .await
+                .map_err(map_ca)
+        })?;
         let tcp_port = server.tcp_port();
         let udp_port = server.udp_port();
         let server = Arc::new(server);
         let run = server.clone();
-        let handle = runtime().spawn(async move {
+        let handle = rt.spawn(async move {
             let _ = run.run().await;
         });
         Ok(CaServer {
-            inner: Mutex::new(Some(ServerState {
+            inner: Held::new(Mutex::new(Some(ServerState {
                 server,
                 handle,
                 _db: db,
-            })),
+            }))),
             tcp_port,
             udp_port,
             addr: IpAddr::from([127, 0, 0, 1]),
@@ -636,9 +640,12 @@ impl CaServer {
 
     /// Stop serving and disconnect every client. Idempotent.
     fn stop(&self, py: Python<'_>) {
-        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(inner) = self.inner.here() else {
+            return;
+        };
+        let state = inner.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(s) = state {
-            block_on(py, async move {
+            close_on(py, async move {
                 s.handle.abort();
                 let _ = s.handle.await;
                 drop(s.server);
@@ -649,9 +656,8 @@ impl CaServer {
 
     fn running(&self) -> bool {
         self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+            .here()
+            .is_some_and(|s| s.lock().unwrap_or_else(|e| e.into_inner()).is_some())
     }
 
     fn tcp_port(&self) -> u16 {

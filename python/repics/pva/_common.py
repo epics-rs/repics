@@ -7,7 +7,7 @@ import os
 from functools import partial
 from typing import Any, Callable
 
-from .._repics import PvaDisconnected, PvaError, PvaRemoteError, PvaTimeout, Value
+from .._repics import PvaDisconnected, PvaError, PvaRemoteError, PvaTimeout, Type, Value
 from .._value import Augmented
 from .nt import ClientUnwrapper, buildNT
 
@@ -57,6 +57,11 @@ def put_request(request: str | None, process: Any, wait: bool | None) -> str | N
     return f"field()record[block={block},process={proc}]"
 
 
+def rpc_argument(value: Value | None) -> Value:
+    """``None`` calls with an empty structure, as in p4p."""
+    return Value(Type([])) if value is None else value
+
+
 def put_plan(
     wrapping: Wrapping, names: list[str], values: list[Any], reqs: list[Any], process: Any, wait: bool | None, get: bool
 ) -> tuple[list[tuple[str, str | None, bool]], Callable[[int, Any], Value]]:
@@ -95,7 +100,9 @@ class Wrapping:
     def __init__(self, nt: Any = None, unwrap: Any = None):
         self.unwrapper: ClientUnwrapper = buildNT(nt, unwrap)
 
-    def unwrap(self, V: Value, name: str) -> Any:
+    def unwrap(self, V: Value | None, name: str) -> Any:
+        if V is None:  # an RPC can be answered without a value
+            return None
         return named(self.unwrapper.unwrap(V), name)
 
     def assign(self, V: Value, values: Any) -> Value:

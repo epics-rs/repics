@@ -12,6 +12,7 @@ import threading
 import time
 from typing import Any, Sequence, Union
 
+from ._fork import anew_in_child
 from ._repics import CaChannel, CaContext
 
 PVs = Union[str, Sequence[str]]
@@ -34,7 +35,7 @@ class _Entry:
         self.subscribers = 0
 
 
-_lock = threading.Lock()
+_lock = anew_in_child(threading.Lock())
 _context: CaContext | None = None
 _entries: dict[str, _Entry] = {}
 

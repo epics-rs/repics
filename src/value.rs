@@ -11,8 +11,6 @@
 //! array of a supported dtype becomes the matching array variant; a list
 //! is a string array if every element is a `str`, else a `float64` array.
 
-use std::ffi::CString;
-
 use epics_base_rs::types::{EpicsValue, PvString};
 use numpy::ndarray::ArrayView1;
 use numpy::{Element, PyArray1, PyArrayMethods, PyReadonlyArray1, PyUntypedArrayMethods};
@@ -35,7 +33,7 @@ where
     A: AsRef<[T]> + Clone + Send + 'static,
 {
     let keep = data.clone();
-    let capsule = PyCapsule::new(py, keep, Some(CString::new("repics.array").unwrap()))?;
+    let capsule = PyCapsule::new_with_value(py, keep, c"repics.array")?;
     let view = ArrayView1::from(data.as_ref());
     // SAFETY: `data` and its clone in the capsule read one buffer behind an
     // `Arc` that is never reallocated or written while shared, so the
@@ -136,6 +134,16 @@ pub fn from_py(obj: &Bound<'_, PyAny>) -> PyResult<PutRequest> {
     )))
 }
 
+/// The items of an array, also when it is strided or not aligned in memory.
+pub(crate) fn numpy_items<T: Element + Copy>(a: &PyReadonlyArray1<'_, T>) -> PyResult<Vec<T>> {
+    if let Ok(items) = a.as_slice() {
+        return Ok(items.to_vec());
+    }
+    let packed = PyArray1::<T>::zeros(a.py(), a.len(), false);
+    a.copy_to(&packed)?;
+    Ok(packed.to_vec()?)
+}
+
 fn numpy_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Option<EpicsValue>> {
     macro_rules! try_dtype {
         ($t:ty, $variant:ident) => {
@@ -143,7 +151,7 @@ fn numpy_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Option<EpicsValue>> {
                 if a.ndim() != 1 {
                     return Err(PyTypeError::new_err("only 1-D arrays can be put"));
                 }
-                return Ok(Some(EpicsValue::$variant(a.as_slice()?.to_vec().into())));
+                return Ok(Some(EpicsValue::$variant(numpy_items(&a)?.into())));
             }
         };
     }

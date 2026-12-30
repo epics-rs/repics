@@ -29,10 +29,12 @@ fn _wait_idle(py: Python<'_>, timeout: f64) -> bool {
     py.detach(|| runtime::wait_idle(std::time::Duration::from_secs_f64(timeout.max(0.0))))
 }
 
-#[pymodule]
+#[pymodule(gil_used = true)]
 fn _repics(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     runtime::configure();
+    runtime::watch_forks()?;
+    m.add_function(wrap_pyfunction!(runtime::usable, m)?)?;
     runtime::init_logging();
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(ca_message, m)?)?;

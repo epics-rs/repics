@@ -31,7 +31,7 @@ use super::client::{PvaContext, parse_request, queue_limit};
 use super::error::{bounded, map_pva};
 use super::value::Value;
 use crate::ca::Drain;
-use crate::runtime::{block_on, into_py_future};
+use crate::runtime::{Held, block_on, close_on, into_py_future};
 
 /// The item kinds `recv_batch` yields; mirrored in `repics.pva._monitor`.
 pub const KIND_VALUE: u8 = 0;
@@ -216,9 +216,9 @@ fn lock(subs: &Subs) -> MutexGuard<'_, HashMap<u32, Entry>> {
 /// One wake for any number of monitors. See the module docs.
 #[pyclass(frozen, module = "repics._repics")]
 pub struct PvaMonitorHub {
-    ready: mpsc::UnboundedSender<u32>,
-    drain: Drain<mpsc::UnboundedReceiver<u32>>,
-    subs: Subs,
+    ready: Held<mpsc::UnboundedSender<u32>>,
+    drain: Held<Drain<mpsc::UnboundedReceiver<u32>>>,
+    subs: Held<Subs>,
     next_id: AtomicU32,
 }
 
@@ -280,11 +280,11 @@ impl PvaMonitorHub {
         })
     }
 
-    fn pauser(&self, id: u32) -> Option<Pauser> {
-        lock(&self.subs)
+    fn pauser(&self, id: u32) -> PyResult<Option<Pauser>> {
+        Ok(lock(self.subs.get()?)
             .get(&id)
             .and_then(|e| e.control.as_ref())
-            .map(|(p, _)| p.clone())
+            .map(|(p, _)| p.clone()))
     }
 }
 
@@ -294,9 +294,9 @@ impl PvaMonitorHub {
     fn new() -> Self {
         let (ready, rx) = mpsc::unbounded_channel();
         Self {
-            ready,
-            drain: Drain::new(rx),
-            subs: Arc::new(Mutex::new(HashMap::new())),
+            ready: Held::new(ready),
+            drain: Held::new(Drain::new(rx)),
+            subs: Held::new(Arc::new(Mutex::new(HashMap::new()))),
             next_id: AtomicU32::new(1),
         }
     }
@@ -315,6 +315,8 @@ impl PvaMonitorHub {
         request: Option<&str>,
         limit: Option<usize>,
     ) -> PyResult<u32> {
+        let client = context.client()?;
+        let subs = self.subs.get()?;
         let req = parse_request(request)?;
         let limit = queue_limit(req.as_ref(), limit);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -325,24 +327,23 @@ impl PvaMonitorHub {
                 limit,
                 signalled: false,
             }),
-            ready: self.ready.clone(),
+            ready: self.ready.get()?.clone(),
         });
-        lock(&self.subs).insert(
+        lock(subs).insert(
             id,
             Entry {
                 monitor: monitor.clone(),
                 control: None,
             },
         );
-        let client = context.client();
         let handle = match block_on(py, open(client, name, req, monitor.clone())) {
             Ok(h) => h,
             Err(e) => {
-                lock(&self.subs).remove(&id);
+                lock(subs).remove(&id);
                 return Err(e);
             }
         };
-        if let Some(e) = lock(&self.subs).get_mut(&id) {
+        if let Some(e) = lock(subs).get_mut(&id) {
             e.control = Some((handle.pauser(), handle));
         }
         monitor.signal(monitor.lock());
@@ -352,27 +353,38 @@ impl PvaMonitorHub {
     /// Stop one monitor and wait for its teardown. Items it had queued
     /// are discarded with it.
     fn close_subscription(&self, py: Python<'_>, id: u32) {
-        let entry = lock(&self.subs).remove(&id);
+        let Some(subs) = self.subs.here() else {
+            return;
+        };
+        let entry = lock(subs).remove(&id);
         if let Some(Entry {
             control: Some((_, handle)),
             ..
         }) = entry
         {
-            block_on(py, handle.stop_sync());
+            close_on(py, handle.stop_sync());
         }
     }
 
     /// Hold server emissions for `id`; a queued value is kept for `resume`.
-    fn pause(&self, py: Python<'_>, id: u32) {
-        if let Some(p) = self.pauser(id) {
-            block_on(py, async move { p.pause().await });
+    fn pause(&self, py: Python<'_>, id: u32) -> PyResult<()> {
+        if let Some(p) = self.pauser(id)? {
+            block_on(py, async move {
+                p.pause().await;
+                Ok(())
+            })?;
         }
+        Ok(())
     }
 
-    fn resume(&self, py: Python<'_>, id: u32) {
-        if let Some(p) = self.pauser(id) {
-            block_on(py, async move { p.resume().await });
+    fn resume(&self, py: Python<'_>, id: u32) -> PyResult<()> {
+        if let Some(p) = self.pauser(id)? {
+            block_on(py, async move {
+                p.resume().await;
+                Ok(())
+            })?;
         }
+        Ok(())
     }
 
     /// Next batch of `(id, kind, payload)` tuples, each monitor's items in
@@ -384,7 +396,7 @@ impl PvaMonitorHub {
     fn recv_batch(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Option<Vec<BatchItem>>> {
         block_on(
             py,
-            Self::do_recv_batch(self.drain.clone(), self.subs.clone(), timeout),
+            Self::do_recv_batch(self.drain.get()?.clone(), self.subs.get()?.clone(), timeout),
         )
     }
 
@@ -396,22 +408,24 @@ impl PvaMonitorHub {
     ) -> PyResult<Bound<'py, PyAny>> {
         into_py_future(
             py,
-            Self::do_recv_batch(self.drain.clone(), self.subs.clone(), timeout),
+            Self::do_recv_batch(self.drain.get()?.clone(), self.subs.get()?.clone(), timeout),
         )
     }
 
     /// Number of monitors not yet closed by `close_subscription`.
     fn __len__(&self) -> usize {
-        lock(&self.subs).len()
+        self.subs.here().map_or(0, |subs| lock(subs).len())
     }
 
     /// Drop every monitor (each sends its own teardown) and close the
     /// queue. A parked `recv_batch` returns `None`.
     fn close(&self, py: Python<'_>) {
-        let dropped: Vec<Entry> = lock(&self.subs).drain().map(|(_, e)| e).collect();
-        block_on(py, async move {
-            drop(dropped);
-        });
-        block_on(py, self.drain.close());
+        if let (Some(subs), Some(drain)) = (self.subs.here(), self.drain.here()) {
+            let dropped: Vec<Entry> = lock(subs).drain().map(|(_, e)| e).collect();
+            close_on(py, async move {
+                drop(dropped);
+                drain.close().await;
+            });
+        }
     }
 }

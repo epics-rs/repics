@@ -233,6 +233,7 @@ def test_pv_put_callback_runs_after_the_callers_timeout(ioc2):
 
     done = threading.Event()
     pv = PV(ioc2.prefix + "slow.A")
+    assert pv.wait_for_connection(5.0)
     t0 = time.monotonic()
     with pytest.raises(repics.CaTimeout, match="timed out after"):
         pv.put(1, wait=True, timeout=0.3, callback=lambda **kw: done.set())

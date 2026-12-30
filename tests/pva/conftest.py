@@ -8,6 +8,8 @@ client checks our server.
 
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 import pytest
 
@@ -40,6 +42,27 @@ class _Handler:
         op.done(NTScalar("d").wrap(float(q.a) + float(q.b)))
 
 
+class _Command:
+    """RPC handler that acts and answers without a value."""
+
+    def rpc(self, pv, op):
+        op.done()
+
+
+class _Echo:
+    """RPC handler that answers with its argument."""
+
+    def rpc(self, pv, op):
+        op.done(op.value())
+
+
+class _Slow:
+    """RPC handler whose command takes longer than the 5 s of a read."""
+
+    def rpc(self, pv, op):
+        threading.Timer(5.5, op.done).start()
+
+
 @pytest.fixture(scope="session")
 def p4p_pvs():
     nt = NTScalar("d", display=True, control=True, valueAlarm=True)
@@ -69,6 +92,9 @@ def p4p_pvs():
         "enum": enum,
         "table": table,
         "ndarray": ndarray,
+        "command": SharedPV(handler=_Command(), nt=NTScalar("i"), initial=0),
+        "echo": SharedPV(handler=_Echo(), nt=NTScalar("i"), initial=0),
+        "slow": SharedPV(handler=_Slow(), nt=NTScalar("i"), initial=0),
     }
     provider = StaticProvider("repics-test")
     for name, pv in pvs.items():

@@ -284,6 +284,18 @@ def test_rpc(ctxt):
     assert r.raw.getID() == "epics:nt/NTScalar:1.0"
 
 
+@pytest.mark.parametrize("policy", [{}, {"nt": False}, {"unwrap": {"epics:nt/NTScalar:1.0": lambda V: V.value}}])
+def test_rpc_answered_without_a_value(p4p_conf, policy):
+    arg = NTURI([]).wrap(name("command"))
+    with Context("pva", conf=p4p_conf, useenv=False, **policy) as C:
+        assert C.rpc(name("command"), arg) is None
+        assert C.rpc(name("command"), arg, throw=False) is None
+
+
+def test_rpc_without_an_argument(ctxt):
+    assert ctxt.rpc(name("echo"), None).todict() == {}
+
+
 def test_monitor(ctxt, p4p_pvs):
     _, pvs, _ = p4p_pvs
     got = []

@@ -30,7 +30,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{CaError, access_denied, map_ca, map_ca_write};
 use crate::runtime::{
-    block_on, bounded, into_py_future, join_all, results_to_py, results_to_py_owned,
+    Held, block_on, bounded, close_on, into_py_future, join_all, results_to_py,
+    results_to_py_owned, settled,
 };
 use crate::value::{self, PutRequest};
 
@@ -464,7 +465,7 @@ impl ConnectionEvent {
 /// A channel's lifecycle event stream, drained with `recv`.
 #[pyclass(frozen, module = "repics._repics")]
 pub struct CaEvents {
-    drain: Drain<broadcast::Receiver<RsConnectionEvent>>,
+    drain: Held<Drain<broadcast::Receiver<RsConnectionEvent>>>,
 }
 
 impl CaEvents {
@@ -487,7 +488,7 @@ impl CaEvents {
     /// `CaTimeout` if nothing arrives in time.
     #[pyo3(signature = (timeout=None))]
     fn recv(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Option<ConnectionEvent>> {
-        block_on(py, Self::do_recv(self.drain.clone(), timeout))
+        block_on(py, Self::do_recv(self.drain.get()?.clone(), timeout))
     }
 
     #[pyo3(signature = (timeout=None))]
@@ -496,11 +497,13 @@ impl CaEvents {
         py: Python<'py>,
         timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        into_py_future(py, Self::do_recv(self.drain.clone(), timeout))
+        into_py_future(py, Self::do_recv(self.drain.get()?.clone(), timeout))
     }
 
     fn close(&self, py: Python<'_>) {
-        block_on(py, self.drain.close());
+        if let Some(drain) = self.drain.here() {
+            close_on(py, drain.close());
+        }
     }
 }
 
@@ -513,36 +516,39 @@ impl CaEvents {
 /// Configuration comes from the `EPICS_CA_*` environment at construction.
 #[pyclass(frozen, module = "repics._repics")]
 pub struct CaContext {
-    client: Arc<CaClient>,
+    client: Held<Arc<CaClient>>,
 }
 
 #[pymethods]
 impl CaContext {
     #[new]
     fn new(py: Python<'_>) -> PyResult<Self> {
-        let client = block_on(py, CaClient::new()).map_err(map_ca)?;
+        let client = block_on(py, async { CaClient::new().await.map_err(map_ca) })?;
         Ok(Self {
-            client: Arc::new(client),
+            client: Held::new(Arc::new(client)),
         })
     }
 
     /// Create a channel handle. The search starts immediately; use
     /// `wait_connected` before reading.
-    fn channel(&self, name: &str) -> CaChannel {
-        CaChannel {
-            inner: self.client.create_channel(name),
+    fn channel(&self, name: &str) -> PyResult<CaChannel> {
+        Ok(CaChannel {
+            inner: Held::new(self.client.get()?.create_channel(name)),
             name: name.to_string(),
-        }
+        })
     }
 
     /// Tear the client down. Channels created from it stop working.
     fn close(&self, py: Python<'_>) {
-        block_on(py, self.client.shutdown());
+        if let Some(client) = self.client.here() {
+            close_on(py, client.shutdown());
+        }
     }
 
     /// Number of live IOC circuits.
-    fn connection_count(&self, py: Python<'_>) -> usize {
-        block_on(py, self.client.ioc_connection_count())
+    fn connection_count(&self, py: Python<'_>) -> PyResult<usize> {
+        let client = self.client.get()?;
+        block_on(py, async { Ok(client.ioc_connection_count().await) })
     }
 
     /// Wait for every channel concurrently. One entry per channel: `None`
@@ -554,10 +560,8 @@ impl CaContext {
         channels: Vec<PyRef<'py, CaChannel>>,
         timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let results = block_on(
-            py,
-            join_all(Self::wait_futs(&channels, timeout), join_error),
-        );
+        let futs = Self::wait_futs(&channels, timeout)?;
+        let results = block_on(py, async { Ok(join_all(futs, join_error).await) })?;
         results_to_py(py, results)
     }
 
@@ -568,7 +572,7 @@ impl CaContext {
         channels: Vec<PyRef<'py, CaChannel>>,
         timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let futs = Self::wait_futs(&channels, timeout);
+        let futs = Self::wait_futs(&channels, timeout)?;
         into_py_future(py, async move {
             results_to_py_owned(join_all(futs, join_error).await)
         })
@@ -594,10 +598,8 @@ impl CaContext {
             form,
             enum_as_string,
         };
-        let results = block_on(
-            py,
-            join_all(Self::get_futs(&channels, req, count, timeout), join_error),
-        );
+        let futs = Self::get_futs(&channels, req, count, timeout)?;
+        let results = block_on(py, async { Ok(join_all(futs, join_error).await) })?;
         results_to_py(py, results)
     }
 
@@ -618,7 +620,7 @@ impl CaContext {
             form,
             enum_as_string,
         };
-        let futs = Self::get_futs(&channels, req, count, timeout);
+        let futs = Self::get_futs(&channels, req, count, timeout)?;
         into_py_future(py, async move {
             results_to_py_owned(join_all(futs, join_error).await)
         })
@@ -638,7 +640,7 @@ impl CaContext {
         connect_timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyList>> {
         let futs = Self::put_futs(&channels, &values, wait, timeout, connect_timeout)?;
-        let results = block_on(py, join_all(futs, join_error));
+        let results = block_on(py, async { Ok(join_all(futs, join_error).await) })?;
         results_to_py(py, results)
     }
 
@@ -669,10 +671,15 @@ impl CaContext {
     fn wait_futs(
         channels: &[PyRef<'_, CaChannel>],
         timeout: Option<f64>,
-    ) -> Vec<impl Future<Output = PyResult<Option<bool>>> + Send + 'static + use<>> {
+    ) -> PyResult<Vec<impl Future<Output = PyResult<Option<bool>>> + Send + 'static + use<>>> {
         channels
             .iter()
-            .map(|c| none_on_success(CaChannel::do_wait_connected(c.inner.clone(), timeout)))
+            .map(|c| {
+                Ok(none_on_success(CaChannel::do_wait_connected(
+                    c.inner()?.clone(),
+                    timeout,
+                )))
+            })
             .collect()
     }
 
@@ -681,10 +688,18 @@ impl CaContext {
         req: GetRequest,
         count: i64,
         timeout: Option<f64>,
-    ) -> Vec<impl Future<Output = PyResult<Snapshot>> + Send + 'static + use<>> {
+    ) -> PyResult<Vec<impl Future<Output = PyResult<Snapshot>> + Send + 'static + use<>>> {
         channels
             .iter()
-            .map(|c| CaChannel::do_get(c.inner.clone(), c.name.clone(), req, count, timeout))
+            .map(|c| {
+                Ok(CaChannel::do_get(
+                    c.inner()?.clone(),
+                    c.name.clone(),
+                    req,
+                    count,
+                    timeout,
+                ))
+            })
             .collect()
     }
 
@@ -708,7 +723,7 @@ impl CaContext {
             .map(|(c, v)| {
                 let req = value::from_py(v)?;
                 Ok(none_on_success(CaChannel::do_put(
-                    c.inner.clone(),
+                    c.inner()?.clone(),
                     req,
                     false,
                     wait,
@@ -726,7 +741,7 @@ impl CaContext {
 
 #[pyclass(frozen, module = "repics._repics")]
 pub struct CaChannel {
-    inner: RsChannel,
+    inner: Held<RsChannel>,
     name: String,
 }
 
@@ -735,8 +750,8 @@ impl CaChannel {
     /// `camonitor` asks for.
     pub(crate) const DEFAULT_MASK: u16 = DBE_VALUE | DBE_LOG | DBE_ALARM;
 
-    pub(crate) fn inner(&self) -> &RsChannel {
-        &self.inner
+    pub(crate) fn inner(&self) -> PyResult<&RsChannel> {
+        self.inner.get()
     }
 
     pub(crate) fn pv_name(&self) -> &str {
@@ -824,10 +839,10 @@ impl CaChannel {
             .await
             .map_err(map_ca)?;
         Ok(CaSubscription {
-            drain: Drain::new(Monitor {
+            drain: Held::new(Drain::new(Monitor {
                 handle,
                 stashed: None,
-            }),
+            })),
             name,
         })
     }
@@ -843,34 +858,35 @@ impl CaChannel {
     /// True once the channel has a live circuit.
     #[getter]
     fn connected(&self) -> bool {
-        self.inner.native_field_type().is_ok()
+        self.inner
+            .here()
+            .is_some_and(|ch| ch.native_field_type().is_ok())
     }
 
     /// The native CA wire type code (0..=6), or `None` before connection.
     #[getter]
     fn dbr(&self) -> Option<u16> {
-        self.inner
-            .native_field_type()
-            .ok()
-            .map(|t| t.ca_wire_type())
+        let ch = self.inner.here()?;
+        ch.native_field_type().ok().map(|t| t.ca_wire_type())
     }
 
     /// The native element count, or `None` before connection.
     #[getter]
     fn element_count(&self) -> Option<u32> {
-        self.inner.element_count().ok()
+        self.inner.here()?.element_count().ok()
     }
 
     /// Facts known once connected; raises `CaDisconnected` before that.
     fn info(&self, py: Python<'_>) -> PyResult<ChannelInfo> {
-        block_on(py, self.inner.info())
-            .map(ChannelInfo::from)
-            .map_err(map_ca)
+        let ch = self.inner()?;
+        block_on(py, async {
+            ch.info().await.map(ChannelInfo::from).map_err(map_ca)
+        })
     }
 
     #[pyo3(signature = (timeout=None))]
     fn wait_connected(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<()> {
-        block_on(py, Self::do_wait_connected(self.inner.clone(), timeout))
+        block_on(py, Self::do_wait_connected(self.inner()?.clone(), timeout))
     }
 
     #[pyo3(signature = (timeout=None))]
@@ -879,7 +895,7 @@ impl CaChannel {
         py: Python<'py>,
         timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        into_py_future(py, Self::do_wait_connected(self.inner.clone(), timeout))
+        into_py_future(py, Self::do_wait_connected(self.inner()?.clone(), timeout))
     }
 
     /// Read the channel, connecting first. `dbr` is a base DBR code
@@ -904,7 +920,13 @@ impl CaChannel {
         };
         block_on(
             py,
-            Self::do_get(self.inner.clone(), self.name.clone(), req, count, timeout),
+            Self::do_get(
+                self.inner()?.clone(),
+                self.name.clone(),
+                req,
+                count,
+                timeout,
+            ),
         )
     }
 
@@ -925,7 +947,13 @@ impl CaChannel {
         };
         into_py_future(
             py,
-            Self::do_get(self.inner.clone(), self.name.clone(), req, count, timeout),
+            Self::do_get(
+                self.inner()?.clone(),
+                self.name.clone(),
+                req,
+                count,
+                timeout,
+            ),
         )
     }
 
@@ -949,7 +977,7 @@ impl CaChannel {
         block_on(
             py,
             Self::do_put(
-                self.inner.clone(),
+                self.inner()?.clone(),
                 req,
                 str_as_chars,
                 wait,
@@ -973,7 +1001,7 @@ impl CaChannel {
         str_as_chars: bool,
     ) -> PyResult<CaPutNotify> {
         let req = value::from_py(value)?;
-        let ch = self.inner.clone();
+        let ch = self.inner()?.clone();
         let reply = block_on(
             py,
             bounded(timeout, async move {
@@ -982,7 +1010,7 @@ impl CaChannel {
             }),
         )?;
         Ok(CaPutNotify {
-            reply: std::sync::Mutex::new(Some(reply)),
+            reply: Held::new(std::sync::Mutex::new(Some(reply))),
         })
     }
 
@@ -999,7 +1027,7 @@ impl CaChannel {
         into_py_future(
             py,
             Self::do_put(
-                self.inner.clone(),
+                self.inner()?.clone(),
                 req,
                 false,
                 wait,
@@ -1028,7 +1056,7 @@ impl CaChannel {
         block_on(
             py,
             Self::do_subscribe(
-                self.inner.clone(),
+                self.inner()?.clone(),
                 self.name.clone(),
                 deadband,
                 mask,
@@ -1053,7 +1081,7 @@ impl CaChannel {
         into_py_future(
             py,
             Self::do_subscribe(
-                self.inner.clone(),
+                self.inner()?.clone(),
                 self.name.clone(),
                 deadband,
                 mask,
@@ -1065,10 +1093,10 @@ impl CaChannel {
     }
 
     /// The channel's lifecycle events from now on.
-    fn events(&self) -> CaEvents {
-        CaEvents {
-            drain: Drain::new(self.inner.connection_events()),
-        }
+    fn events(&self) -> PyResult<CaEvents> {
+        Ok(CaEvents {
+            drain: Held::new(Drain::new(self.inner()?.connection_events())),
+        })
     }
 
     fn __repr__(&self) -> String {
@@ -1079,7 +1107,7 @@ impl CaChannel {
 /// A write `CaChannel.put_notify` has sent.
 #[pyclass(frozen, module = "repics._repics")]
 pub struct CaPutNotify {
-    reply: std::sync::Mutex<Option<PutReply>>,
+    reply: Held<std::sync::Mutex<Option<PutReply>>>,
 }
 
 #[pymethods]
@@ -1089,11 +1117,12 @@ impl CaPutNotify {
     fn wait(&self, py: Python<'_>) -> PyResult<()> {
         let reply = self
             .reply
+            .get()?
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or_else(|| CaError::new_err(("put completion already waited for", ECA_INTERNAL)))?;
-        block_on(py, reply).map_err(map_ca_write)
+        block_on(py, async { reply.await.map_err(map_ca_write) })
     }
 }
 
@@ -1129,7 +1158,7 @@ impl Monitor {
 /// a runtime thread. Dropping or closing it unsubscribes.
 #[pyclass(frozen, module = "repics._repics")]
 pub struct CaSubscription {
-    drain: Drain<Monitor>,
+    drain: Held<Drain<Monitor>>,
     name: String,
 }
 
@@ -1226,7 +1255,7 @@ impl CaSubscription {
     fn recv(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Option<Snapshot>> {
         block_on(
             py,
-            Self::do_recv(self.drain.clone(), self.name.clone(), timeout),
+            Self::do_recv(self.drain.get()?.clone(), self.name.clone(), timeout),
         )
     }
 
@@ -1238,7 +1267,7 @@ impl CaSubscription {
     ) -> PyResult<Bound<'py, PyAny>> {
         into_py_future(
             py,
-            Self::do_recv(self.drain.clone(), self.name.clone(), timeout),
+            Self::do_recv(self.drain.get()?.clone(), self.name.clone(), timeout),
         )
     }
 
@@ -1254,7 +1283,12 @@ impl CaSubscription {
     ) -> PyResult<Option<Vec<Snapshot>>> {
         block_on(
             py,
-            Self::do_recv_batch(self.drain.clone(), self.name.clone(), max_items, timeout),
+            Self::do_recv_batch(
+                self.drain.get()?.clone(),
+                self.name.clone(),
+                max_items,
+                timeout,
+            ),
         )
     }
 
@@ -1267,25 +1301,34 @@ impl CaSubscription {
     ) -> PyResult<Bound<'py, PyAny>> {
         into_py_future(
             py,
-            Self::do_recv_batch(self.drain.clone(), self.name.clone(), max_items, timeout),
+            Self::do_recv_batch(
+                self.drain.get()?.clone(),
+                self.name.clone(),
+                max_items,
+                timeout,
+            ),
         )
     }
 
     fn pause(&self, py: Python<'_>) -> PyResult<()> {
-        block_on(py, self.drain.with(|m| m.handle.pause()))
+        block_on(py, self.drain.get()?.with(|m| m.handle.pause()))
     }
 
     fn resume(&self, py: Python<'_>) -> PyResult<()> {
-        block_on(py, self.drain.with(|m| m.handle.resume()))
+        block_on(py, self.drain.get()?.with(|m| m.handle.resume()))
     }
 
     /// Unsubscribe. A parked `recv` returns `None`.
     fn close(&self, py: Python<'_>) {
-        block_on(py, self.drain.close());
+        if let Some(drain) = self.drain.here() {
+            close_on(py, drain.close());
+        }
     }
 
     fn close_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let drain = self.drain.clone();
+        let Some(drain) = self.drain.here().cloned() else {
+            return settled(py, py.None());
+        };
         into_py_future(py, async move {
             drain.close().await;
             Ok(())

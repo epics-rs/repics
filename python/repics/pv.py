@@ -21,8 +21,9 @@ import numpy
 from . import ca
 from ._context import Deadline, channel, note_connected
 from ._dbr import DBR_CHAR, DBR_ENUM, ECA_TIMEOUT, _DATATYPE_STRINGS
+from ._fork import Refused, anew_in_child
 from ._ops import put_value
-from ._repics import CaError, CaTimeout
+from ._repics import CaError, CaTimeout, usable
 from ._value import CaNothing
 
 __all__ = ["PV", "get_pv"]
@@ -112,6 +113,7 @@ class PV:
         self.callbacks: dict[int, tuple[Callable[..., Any], dict[str, Any]]] = {}
         self.connection_callbacks: list[Callable[..., Any]] = []
         self.access_callbacks: list[Callable[..., Any]] = []
+        anew_in_child(self)
         self._ch = channel(pvname)
         self._monitored = False
         if callback is not None:
@@ -134,6 +136,11 @@ class PV:
             values=auto_monitor is None or bool(auto_monitor),
             values_max_count=self.AUTOMONITOR_MAXLENGTH if auto_monitor is None else None,
         )
+
+    def _at_fork_reinit(self) -> None:
+        self._args = Refused()
+        self._ctrl = None
+        self._lock = threading.RLock()
 
     # -- connection
 
@@ -438,6 +445,7 @@ class PV:
     ) -> int:
         """Register ``callback(**kw)``; returns its index. ``run_now`` calls
         it at once with the current value."""
+        usable()
         if index is None:
             index = 1 + max(self.callbacks, default=0)
         self.callbacks[index] = (callback, kw)
@@ -503,7 +511,7 @@ class PV:
 
 
 _pvs: dict[tuple[str, str], PV] = {}
-_pvs_lock = threading.Lock()
+_pvs_lock = anew_in_child(threading.Lock())
 
 
 def get_pv(pvname: str, form: str = "time", connect: bool = False, timeout: float = 5.0, **kw: Any) -> PV:

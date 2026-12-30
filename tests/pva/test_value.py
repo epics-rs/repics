@@ -97,6 +97,16 @@ def test_ntndarray_round_trip_shape_and_dtype():
     np.testing.assert_array_equal(out, img)
 
 
+def test_an_array_may_lie_anyhow_in_memory():
+    packed = np.frombuffer(b"\0" + np.arange(12, dtype="u2").tobytes(), "<u2", offset=1)
+    assert not packed.flags.aligned
+    for data in packed, np.arange(24, dtype="u2")[::2]:
+        V = NTScalar("aH").wrap(data)
+        np.testing.assert_array_equal(V.value, data)
+        out = NTNDArray().unwrap(NTNDArray().wrap(data.reshape(3, 4)))
+        np.testing.assert_array_equal(out, data.reshape(3, 4))
+
+
 def test_nturi():
     nt = NTURI([("a", "d"), ("b", "s")])
     V = nt.wrap("pv:name", kws={"a": 1.5, "b": "x"})
@@ -110,11 +120,14 @@ def test_nturi():
 
 
 _PYTHON_INSIDE_A_VALUE = """
+import builtins
+import sys
 import threading
 from repics.pva import Type, Value
 pair = ("S", None, [("p", "i"), ("q", "i")])
+apart = ("S", None, [("p", "i"), ("d", "ad"), ("q", "i")])
 v = Value(
-    Type([("s", "s"), ("x", "d"), ("d", "ad"), ("l", "as"), ("a", pair), ("b", pair), ("any", "v")]),
+    Type([("s", "s"), ("x", "d"), ("d", "ad"), ("l", "as"), ("a", pair), ("b", pair), ("any", "v"), ("c", apart)]),
     {"x": 1.5, "b": {"p": 3, "q": 4}},
 )
 
@@ -148,6 +161,52 @@ def while_read(name, value):
 def slow():
     threading.Event().wait(0.001)
     return "slow"
+
+def write_while_read(read, before, after):
+    # The first array a process reads imports numpy's C interface.
+    real, wrote = builtins.__import__, []
+
+    def write_first(*args, **kw):
+        if not wrote:
+            wrote.append(True)
+            v["b"] = {"p": 5, "q": 6}
+        return real(*args, **kw)
+
+    builtins.__import__ = write_first
+    got = read()
+    builtins.__import__ = real
+    assert wrote and got == before and read() == after, got
+
+def lists(d):
+    return {k: x.tolist() if hasattr(x, "tolist") else x for k, x in dict(d).items()}
+
+def two_read_while_one_writes():
+    real, odd, k = builtins.__import__, [], 1
+    v["c"] = {"p": k, "q": k}
+
+    def after_a_write(*args, **kw):
+        builtins.__import__ = real
+        seen = k
+        while k < seen + 2:
+            threading.Event().wait(0.001)
+        return real(*args, **kw)
+
+    def read():
+        for _ in range(300):
+            for c in v["c"].todict(), v.todict()["c"], dict(dict(v.tolist())["c"]):
+                if c["p"] != c["q"]:
+                    odd.append(c)
+
+    builtins.__import__ = after_a_write
+    sys.setswitchinterval(1e-6)
+    threads = [threading.Thread(target=read) for _ in range(2)]
+    for t in threads:
+        t.start()
+    while any(t.is_alive() for t in threads):
+        k += 1
+        v["c"] = {"p": k, "q": k}
+    assert builtins.__import__ is real and not odd, odd[:3]
+    assert v["c"]["p"] == k
 """
 
 
@@ -165,6 +224,24 @@ def slow():
 )
 def test_assignment_that_runs_python(case):
     # A deadlock stops the whole interpreter, so it is watched from outside.
+    subprocess.run([sys.executable, "-c", _PYTHON_INSIDE_A_VALUE + case], timeout=60, check=True)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            "write_while_read(lambda: lists(v.todict())['b'], {'p': 3, 'q': 4}, {'p': 5, 'q': 6})",
+            id="todict",
+        ),
+        pytest.param(
+            "write_while_read(lambda: lists(v.tolist())['b'], [('p', 3), ('q', 4)], [('p', 5), ('q', 6)])",
+            id="tolist",
+        ),
+        pytest.param("two_read_while_one_writes()", id="threads"),
+    ],
+)
+def test_a_read_shows_one_value(case):
     subprocess.run([sys.executable, "-c", _PYTHON_INSIDE_A_VALUE + case], timeout=60, check=True)
 
 
