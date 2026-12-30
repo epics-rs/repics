@@ -123,3 +123,20 @@ def ioc2(ca_env):
         yield ioc
     finally:
         ioc.stop()
+
+
+@pytest.fixture
+def linger():
+    """Makes the thread that posts a result to a loop stand still after the post."""
+
+    def apply(loop):
+        post = loop.call_soon_threadsafe
+
+        def post_and_stand(*args, **kwargs):
+            handle = post(*args, **kwargs)
+            time.sleep(0.05)
+            return handle
+
+        loop.call_soon_threadsafe = post_and_stand
+
+    return apply

@@ -324,15 +324,17 @@ where
         };
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            let Some(result) = result else {
-                return;
-            };
             // SAFETY: a plain flag read; the only defence left when the
             // interpreter has gone before `wait_idle` could run.
             if unsafe { pyo3::ffi::Py_IsInitialized() } == 0 {
                 return;
             }
-            Python::attach(|py| {
+            // `move`: a reference dropped detached is only given back at the next
+            // attach, and an operation in `target`'s result stays unanswered.
+            Python::attach(move |py| {
+                let Some(result) = result else {
+                    return;
+                };
                 let fut = target.bind(py);
                 if fut
                     .call_method0("cancelled")

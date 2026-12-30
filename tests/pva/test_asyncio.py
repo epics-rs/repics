@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import subprocess
+import sys
 import time
+import weakref
 
 import numpy as np
 import pytest
 
+from repics import _repics
 from repics.pva import Disconnected, PvaError, PvaRemoteError, PvaTimeout, Value
 from repics.pva.asyncio import Context
 from repics.pva.nt import NTScalar, NTURI
@@ -499,6 +504,55 @@ def test_server_handler_without_done_fails_op():
                     await C.put(P + "nodone", 2)
                 assert await C.get(P + "nodone") == 1
         pv.stop()
+
+    asyncio.run(main())
+
+
+_PUT = """
+import json, sys, time
+from repics.pva import Context
+conf, name = sys.argv[1:]
+with Context("pva", conf=json.loads(conf), useenv=False) as C:
+    C.get(name)
+    time.sleep(0.2)  # the put finds the server's loop waiting
+    try:
+        C.put(name, 2)
+    except Exception as e:
+        print(type(e).__name__, e)
+"""
+
+
+def test_server_that_is_idle_fails_put_without_done(linger):
+    # The client is a process of its own, so nothing here calls into repics
+    # after the handler: the operation has to go by itself.
+    async def main():
+        linger(asyncio.get_running_loop())
+        pv = SharedPV(nt=NTScalar("i"), initial=1)
+
+        @pv.put
+        async def onput(pv, op):
+            pass
+
+        with Server(providers=[{P + "idle": pv}], isolate=True) as S:
+            client = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", _PUT, json.dumps(S.conf()), P + "idle",
+                stdout=subprocess.PIPE,
+            )
+            out, _ = await client.communicate()
+        pv.stop()
+        assert out.startswith(b"PvaRemoteError") and b"without done" in out
+
+    asyncio.run(main())
+
+
+def test_cancelled_awaitable_goes_with_its_last_reference():
+    async def main():
+        fut = _repics.PvaWorkQueue().recv_async()
+        ref = weakref.ref(fut)
+        fut.cancel()
+        await asyncio.wait([fut])
+        del fut
+        assert await _until(lambda: ref() is None, timeout=2.0)
 
     asyncio.run(main())
 
