@@ -500,6 +500,7 @@ def test_server_handler_without_done_fails_op():
 
         with Server(providers=[{P + "nodone": pv}], isolate=True) as S:
             async with Context("pva", conf=S.conf(), useenv=False) as C:
+                await C.get(P + "nodone", timeout=30.0)  # connecting is not under test
                 with pytest.raises(PvaRemoteError, match="without done"):
                     await C.put(P + "nodone", 2)
                 assert await C.get(P + "nodone") == 1
@@ -513,7 +514,7 @@ import json, sys, time
 from repics.pva import Context
 conf, name = sys.argv[1:]
 with Context("pva", conf=json.loads(conf), useenv=False) as C:
-    C.get(name)
+    C.get(name, timeout=30)
     time.sleep(0.2)  # the put finds the server's loop waiting
     try:
         C.put(name, 2)

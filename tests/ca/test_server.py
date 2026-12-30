@@ -221,7 +221,7 @@ def test_close_and_open_while_another_thread_posts():
 _PUT = """
 import sys
 from repics.ca import caput, connect
-connect(sys.argv[1], timeout=5)
+connect(sys.argv[1], timeout=30)
 try:
     caput(sys.argv[1], 2, wait=True, timeout=5)
 except Exception as e:
