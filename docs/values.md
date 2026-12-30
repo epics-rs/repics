@@ -193,6 +193,10 @@ one leaf does not undo the structure mark. Marking the root (a bare
 `changedSet()` is then empty while `changed()` is `True` and
 `changedSet(expand=True)` lists every leaf.
 
+What was received or read from an array, a union or a variant has its leaves
+marked and no structure, so `changedSet()` lists them and `unmark()` takes
+one out.
+
 ```python
 import numpy as np
 from repics.pva import Type, Value

@@ -327,8 +327,10 @@ def test_rpc_without_an_argument(ctxt):
 def test_an_rpc_reply_counts_as_marked(ctxt):
     spec = [("a", "i"), ("s", ("S", None, [("b", "i")]))]
     reply = ctxt.rpc(name("echo"), Value(Type(spec), {"a": 1}))
-    assert reply.changedSet(expand=True) == {"a", "s.b"}
+    assert reply.changedSet() == {"a", "s.b"}
     assert Value(Type([("r", ("S", None, spec))]), {"r": reply}).todict() == {"r": {"a": 1, "s": {"b": 0}}}
+    reply.unmark("s")
+    assert reply.changedSet() == {"a"}
 
 
 def test_a_refusal_is_the_servers_text_alone(ctxt):

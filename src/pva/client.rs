@@ -16,7 +16,6 @@ use epics_pva_rs::client_native::{PvaClient, PvaClientBuilder};
 use epics_pva_rs::config::parse_endpoints_with_port;
 use epics_pva_rs::proto::BitSet;
 use epics_pva_rs::pv_request::PvRequestExpr;
-use epics_pva_rs::pvdata::encode::marked_changed_bitset;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, ScalarValue};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -42,21 +41,9 @@ pub(super) fn parse_request(request: Option<&str>) -> PyResult<Option<PvRequestE
     }
 }
 
-fn marks_for(desc: &FieldDesc, marked: Option<&[String]>) -> BitSet {
-    match marked {
-        None => {
-            let mut all = BitSet::new();
-            for b in 0..desc.total_bits() {
-                all.set(b);
-            }
-            all
-        }
-        Some(paths) => marked_changed_bitset(desc, paths),
-    }
-}
-
 fn read_to_value(read: MarkedRead) -> Value {
-    let marks = marks_for(&read.desc, read.marked_paths().as_deref());
+    let whole = || BitSet::all_set(read.desc.total_bits());
+    let marks = read.marked.unwrap_or_else(whole);
     Value::from_parts(read.desc, read.value, marks)
 }
 

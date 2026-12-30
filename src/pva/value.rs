@@ -95,6 +95,22 @@ fn children(desc: &FieldDesc, bit: usize) -> Vec<(&str, &FieldDesc, usize)> {
     out
 }
 
+/// Mark the leaves of each marked structure in its place, as pvxs marks what
+/// it decodes: a structure's own bit would outlast an unmark of its members.
+fn mark_leaves(desc: &FieldDesc, bit: usize, above: bool, marks: &mut BitSet) {
+    if let FieldDesc::Structure { fields, .. } = desc {
+        let whole = above || marks.get(bit);
+        marks.clear(bit);
+        let mut b = bit + 1;
+        for (_, child) in fields {
+            mark_leaves(child, b, whole, marks);
+            b += child.total_bits();
+        }
+    } else if above {
+        marks.set(bit);
+    }
+}
+
 fn scalar_code(st: ScalarType) -> &'static str {
     match st {
         ScalarType::Boolean => "?",
@@ -506,7 +522,9 @@ pub struct Value {
 }
 
 impl Value {
-    pub fn from_parts(desc: Arc<FieldDesc>, field: PvField, marks: BitSet) -> Self {
+    /// What was read or received, `marks` as the wire has them.
+    pub fn from_parts(desc: Arc<FieldDesc>, field: PvField, mut marks: BitSet) -> Self {
+        mark_leaves(&desc, 0, false, &mut marks);
         Value {
             root: Arc::new(Mutex::new(Root {
                 desc,

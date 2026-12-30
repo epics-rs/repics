@@ -438,6 +438,24 @@ def test_an_element_built_from_a_value_holds_its_marked_members(field, take, rea
     assert read(W[field]).changedSet(expand=True) == {"a", "b", "n.x", "n.y"}
 
 
+@pytest.mark.parametrize("field, give, read", [
+    ("as", lambda s: [s], lambda f: f[0]),
+    ("u", lambda s: ("p", s), lambda f: f),
+    ("au", lambda s: [("p", s)], lambda f: f[0]),
+    ("v", lambda s: s, lambda f: f),
+    ("av", lambda s: [s], lambda f: f[0]),
+])
+def test_a_member_of_an_element_can_be_unmarked(field, give, read):
+    E = read(Value(PARTS, {field: give(Value(PARTS, {"s": NEW}).s)})[field])
+    assert E.changedSet() == {"a", "b", "n.x", "n.y"}
+    E.unmark("n")
+    E.mark("a", False)
+    assert E.changedSet() == {"b"}
+    W = parts(t=OLD)
+    W.t = E
+    assert W.t.todict() == taken(OLD, {"b"})
+
+
 def test_a_variant_takes_a_value_whole():
     V = parts("s.a", s=NEW)
     W = Value(PARTS, {"v": V.s, "av": [V.s]})
