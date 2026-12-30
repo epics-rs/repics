@@ -197,6 +197,19 @@ def test_monitor_carries_marks(client, served):
         assert got[3] == (8.0, {"display.description"})
 
 
+def test_post_a_member_value_sends_what_is_marked_in_it(client, served):
+    _, _, pvs = served
+    T = pvs["scalar"].current().raw.type()
+    V = Value(T, {"display": {"units": "um"}})
+    got = []
+    with client.monitor(P + "scalar", lambda v: got.append((set(v.raw.changedSet()), v.raw.display.description))):
+        assert _wait(lambda: len(got) >= 1)
+        pvs["scalar"].post(Value(T, {"display": {"description": "kept"}}))
+        pvs["scalar"].post(Value(T, {"display": V.display}))
+        assert _wait(lambda: got[-1][0] == {"display.units"})
+    assert got[-1][1] == "kept"
+
+
 def test_connect_hooks():
     rec = Recorder()
     pv = SharedPV(handler=rec, nt=NTScalar("i"), initial=0)

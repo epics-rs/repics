@@ -362,6 +362,88 @@ def test_a_value_with_structures_in_unions_is_assigned(spec, value, read):
     assert (read(B.d.f).getID(), read(B.d.f).y) == ("sid", 1)
 
 
+PART = [("a", "i"), ("b", "s"), ("n", ("S", None, [("x", "i"), ("y", "i")]))]
+PARTS = Type([
+    ("s", ("S", None, PART)), ("t", ("S", None, PART)), ("w", ("S", None, [("s", ("S", None, PART))])),
+    ("as", ("aS", None, PART)), ("u", ("U", None, [("i", "i"), ("p", ("S", None, PART))])),
+    ("au", ("aU", None, [("i", "i"), ("p", ("S", None, PART))])), ("v", "v"), ("av", "av"),
+])
+OLD = {"a": 1, "b": "old", "n": {"x": 2, "y": 3}}
+NEW = {"a": 7, "b": "new", "n": {"x": 8, "y": 9}}
+NOTHING = {"a": 0, "b": "", "n": {"x": 0, "y": 0}}
+
+
+def parts(*marks, **fields):
+    """A Value of PARTS that holds ``fields``, with ``marks`` alone marked."""
+    V = Value(PARTS, fields)
+    V.unmark()
+    for m in marks:
+        V.mark(m)
+    return V
+
+
+def taken(old, marked):
+    """``old`` with the members ``marked`` taken from NEW."""
+    n = {k: (NEW if f"n.{k}" in marked else old)["n"][k] for k in ("x", "y")}
+    return {**{k: (NEW if k in marked else old)[k] for k in ("a", "b")}, "n": n}
+
+
+@pytest.mark.parametrize("marks, marked", [
+    (["s.a", "s.n.y"], {"a", "n.y"}),
+    (["s.n"], {"n.x", "n.y"}),
+    (["s"], {"a", "b", "n.x", "n.y"}),
+    ([None], {"a", "b", "n.x", "n.y"}),
+    (["t.a"], set()),
+])
+def test_a_values_marked_members_alone_are_copied(marks, marked):
+    V = parts(*marks, s=NEW)
+    W = parts(t=OLD, w={"s": OLD})
+    W.t = V.s
+    W["w"] = {"s": V.s}
+    assert W.t.todict() == W.w.s.todict() == taken(OLD, marked)
+    assert W.changedSet(expand=True) == {f"{to}.{m}" for to in ("t", "w.s") for m in marked}
+    W = Value(PARTS, {"t": V.s})
+    assert (W.t.todict(), W.t.changedSet(expand=True)) == (taken(NOTHING, marked), marked)
+    W = Value(PARTS, V)
+    assert (W.s.todict(), W.s.changedSet(expand=True)) == (taken(NOTHING, marked), marked)
+
+
+def test_a_member_that_is_not_marked_need_not_fit():
+    src = Value(Type([("a", "i"), ("b", ("S", None, [("x", "i")])), ("z", "i")]), {"a": 7, "z": 1})
+    src.unmark("z")
+    W = parts(t=OLD)
+    W.t = src
+    assert (W.t.todict(), W.changedSet()) == ({**OLD, "a": 7}, {"t.a"})
+    src.mark("z")
+    with pytest.raises(KeyError, match="no such member field .*z"):
+        W.t = src
+
+
+@pytest.mark.parametrize("field, take, read", [
+    ("as", lambda s: [s], lambda f: f[0]),
+    ("u", lambda s: s, lambda f: f),
+    ("u", lambda s: ("p", s), lambda f: f),
+    ("au", lambda s: [s], lambda f: f[0]),
+    ("au", lambda s: [("p", s)], lambda f: f[0]),
+])
+def test_an_element_built_from_a_value_holds_its_marked_members(field, take, read):
+    V = parts("s.a", "s.n.y", s=NEW)
+    W = Value(PARTS, {field: take(V.s)})
+    held = taken(NOTHING, {"a", "n.y"})
+    assert read(W[field]).todict() == held
+    # an element is sent whole, so nothing of it counts as unmarked
+    again = parts(t=OLD)
+    again.t = read(W[field])
+    assert again.t.todict() == held
+    assert read(W[field]).changedSet(expand=True) == {"a", "b", "n.x", "n.y"}
+
+
+def test_a_variant_takes_a_value_whole():
+    V = parts("s.a", s=NEW)
+    W = Value(PARTS, {"v": V.s, "av": [V.s]})
+    assert W.v.todict() == W.av[0].todict() == NEW
+
+
 def test_a_dict_is_a_unions_structure_member():
     members = [("n", "i"), ("s", ("S", None, [("y", "i")]))]
     V = Value(Type([("u", ("U", None, members)), ("au", ("aU", None, members))]))
@@ -411,3 +493,13 @@ def test_a_member_is_named_as_in_p4p():
     for read in (V.todict, V.tolist, V.items):
         with pytest.raises(KeyError, match="no such member field .*nope"):
             read("nope")
+
+
+def test_a_structure_that_did_not_change_is_passed_on_whole():
+    T = Type([("value", "d"), ("alarm", ("S", None, [("severity", "i")]))])
+    u = Value(T, {"value": 1, "alarm": {"severity": 2}})
+    u.unmark("alarm")
+    assert Value(T, {"alarm": u["alarm"]}).alarm.severity == 0
+    assert Value(T, {"alarm": u["alarm"].todict()}).alarm.severity == 2
+    u.mark()
+    assert Value(T, {"alarm": u["alarm"]}).alarm.severity == 2

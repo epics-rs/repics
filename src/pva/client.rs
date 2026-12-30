@@ -278,9 +278,10 @@ impl PvaContext {
                 }
             }
             .map_err(map_pva)?;
-            Ok(reply
-                .into_value()
-                .map(|(d, v)| Value::from_parts(Arc::new(d), v, BitSet::new())))
+            Ok(reply.into_value().map(|(d, v)| {
+                let marks = BitSet::all_set(d.total_bits());
+                Value::from_parts(Arc::new(d), v, marks)
+            }))
         })
         .await
     }

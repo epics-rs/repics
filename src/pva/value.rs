@@ -434,6 +434,14 @@ pub struct Root {
 }
 
 impl Root {
+    /// Whether a structure that holds the field at `path` is marked.
+    fn marked_above(&self, path: &str) -> bool {
+        let above = path.match_indices('.').map(|(i, _)| &path[..i]);
+        std::iter::once("")
+            .chain(above)
+            .any(|p| self.desc.bit_for_path(p).is_some_and(|b| self.marks.get(b)))
+    }
+
     fn mark_span(&mut self, path: &str, val: bool) -> bool {
         let Some(sub) = desc_at(&self.desc, path) else {
             return false;
@@ -757,18 +765,7 @@ impl Value {
             };
             let start = g.desc.bit_for_path(&path).unwrap_or(0);
             let end = start + sub.total_bits();
-            if (start..end).any(|b| g.marks.get(b)) {
-                return Ok(true);
-            }
-            // Ancestors, innermost first.
-            let mut p = path.as_str();
-            while let Some(i) = p.rfind('.') {
-                p = &p[..i];
-                if g.desc.bit_for_path(p).is_some_and(|b| g.marks.get(b)) {
-                    return Ok(true);
-                }
-            }
-            if g.marks.get(0) {
+            if g.marks.any_in(start..end) || g.marked_above(&path) {
                 return Ok(true);
             }
         }
@@ -791,14 +788,9 @@ impl Value {
             return Err(PyKeyError::new_err("view path vanished"));
         };
         let bit = g.desc.bit_for_path(&self.prefix).unwrap_or(0);
-        let mut ancestor = g.marks.get(0);
-        let mut p = self.prefix.as_str();
-        while let Some(i) = p.rfind('.') {
-            p = &p[..i];
-            ancestor |= g.desc.bit_for_path(p).is_some_and(|b| g.marks.get(b));
-        }
+        let above = g.marked_above(&self.prefix);
         let mut paths = Vec::new();
-        collect_marked(sub, bit, "", &g.marks, ancestor, expand, &mut paths);
+        collect_marked(sub, bit, "", &g.marks, above, expand, &mut paths);
         drop(g);
         let mut out: BTreeSet<String> = paths.into_iter().collect();
         if parents {
@@ -1019,8 +1011,11 @@ fn untyped_array_to_py(py: Python<'_>, st: ScalarType, v: &[ScalarValue]) -> PyR
     }
 }
 
+/// A structure of an array, a union or a variant. These are stored and sent
+/// whole and carry no marks, so all of it counts as set.
 fn detached(desc: &FieldDesc, field: &PvField) -> Value {
-    Value::from_parts(Arc::new(desc.clone()), field.clone(), BitSet::new())
+    let marks = BitSet::all_set(desc.total_bits());
+    Value::from_parts(Arc::new(desc.clone()), field.clone(), marks)
 }
 
 /// The first argument of `Value.todict`.
@@ -1496,7 +1491,17 @@ fn build_union(
     })
 }
 
+/// A variant takes a Value as it is, with the members that are not marked.
 fn build_variant(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<VariantValue> {
+    if let Ok(v) = obj.cast::<Value>() {
+        let v = v.get();
+        let (desc, root) = v.share();
+        let (desc, value) = located(&desc, &root, &v.prefix)?;
+        return Ok(VariantValue {
+            desc: Some(desc.clone()),
+            value: value.clone(),
+        });
+    }
     match infer_desc(obj)? {
         None => Ok(VariantValue {
             desc: None,
@@ -1597,28 +1602,48 @@ fn like_member<'a>(
         .or(named.filter(|(_, m)| compound && discriminant(m) == discriminant(d)))
 }
 
-/// `convert` for a structure read from a Value.
+/// A structure read from a Value.
+struct Source<'s> {
+    desc: &'s FieldDesc,
+    value: &'s PvField,
+    bit: usize,
+    marks: &'s BitSet,
+    /// It is marked itself, or a structure that holds it is.
+    whole: bool,
+}
+
+/// `convert` for a structure read from a Value: what is marked there.
 fn convert_members<'a>(
     py: Python<'_>,
     desc: &'a FieldDesc,
     names: &[&'a str],
     bit: usize,
-    from: &FieldDesc,
-    value: &PvField,
+    from: Source<'_>,
     changes: &mut Vec<Change<'a>>,
 ) -> PyResult<()> {
-    let (FieldDesc::Structure { fields, .. }, PvField::Structure(value)) = (from, value) else {
+    let PvField::Structure(value) = from.value else {
         return Err(PyTypeError::new_err("not a structure"));
     };
     let members = children(desc, bit);
-    for (key, d) in fields {
+    for (key, d, sbit) in children(from.desc, from.bit) {
+        let whole = from.whole || from.marks.get(sbit);
+        if !whole && !from.marks.any_in(sbit..sbit + d.total_bits()) {
+            continue;
+        }
         let Some(v) = value.get_field(key) else {
             continue;
         };
         let (name, cdesc, cbit) = child(&members, key)?;
         let names = [names, &[name]].concat();
         if let (FieldDesc::Structure { .. }, FieldDesc::Structure { .. }) = (cdesc, d) {
-            convert_members(py, cdesc, &names, cbit, d, v, changes)?;
+            let from = Source {
+                desc: d,
+                value: v,
+                bit: sbit,
+                whole,
+                ..from
+            };
+            convert_members(py, cdesc, &names, cbit, from, changes)?;
         } else if cdesc == d {
             changes.push(Change {
                 names,
@@ -1649,13 +1674,20 @@ fn convert<'a>(
         FieldDesc::Structure { .. } => {
             if let Ok(v) = obj.cast::<Value>() {
                 let v = v.get();
-                let (from, root) = v.share();
-                let (Some(from), Some(value)) =
-                    (desc_at(&from, &v.prefix), field_at(&root, &v.prefix))
-                else {
-                    return Err(PyTypeError::new_err("not a structure"));
+                let g = v.lock();
+                let (root, field, marks) = (g.desc.clone(), g.field.clone(), g.marks.clone());
+                let whole = g.marked_above(&v.prefix);
+                drop(g);
+                let (desc_from, value) = located(&root, &field, &v.prefix)?;
+                let bit_from = root.bit_for_path(&v.prefix).unwrap_or(0);
+                let from = Source {
+                    desc: desc_from,
+                    value,
+                    bit: bit_from,
+                    marks: &marks,
+                    whole: whole || marks.get(bit_from),
                 };
-                return convert_members(py, desc, names, bit, from, value, changes);
+                return convert_members(py, desc, names, bit, from, changes);
             }
             let dict = obj.cast::<PyDict>().map_err(|_| {
                 PyTypeError::new_err(format!(

@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from repics import CaError, PvaDisconnected, PvaError, PvaRemoteError, PvaTimeout
-from repics.pva import Cancelled, Context, Disconnected, Finished, Value
+from repics.pva import Cancelled, Context, Disconnected, Finished, Type, Value
 from repics.pva.asyncio import Context as AsyncContext
 from repics.pva.nt import NTURI
 
@@ -179,6 +179,17 @@ def test_put_value_marks_only(ctxt):
     ctxt.put(name("integer"), 7)
 
 
+def test_put_a_member_value_sends_what_is_marked_in_it(ctxt):
+    V = Value(ctxt.get(name("scalar")).raw.type())
+    V["alarm.status"] = 5
+    try:
+        ctxt.put(name("scalar"), {"value": 2.5, "alarm": V.alarm})
+        v = ctxt.get(name("scalar"))
+        assert (v, v.raw.alarm.todict()) == (2.5, {"severity": 1, "status": 5, "message": "HIGH"})
+    finally:
+        ctxt.put(name("scalar"), {"value": 1.5, "alarm": {"status": 3}})
+
+
 def test_put_rejected_by_handler(ctxt):
     with pytest.raises(PvaRemoteError, match="too big"):
         ctxt.put(name("scalar"), 1000.0)
@@ -301,6 +312,13 @@ def test_rpc_answered_without_a_value(p4p_conf, policy):
 
 def test_rpc_without_an_argument(ctxt):
     assert ctxt.rpc(name("echo"), None).todict() == {}
+
+
+def test_an_rpc_reply_counts_as_marked(ctxt):
+    spec = [("a", "i"), ("s", ("S", None, [("b", "i")]))]
+    reply = ctxt.rpc(name("echo"), Value(Type(spec), {"a": 1}))
+    assert reply.changedSet(expand=True) == {"a", "s.b"}
+    assert Value(Type([("r", ("S", None, spec))]), {"r": reply}).todict() == {"r": {"a": 1, "s": {"b": 0}}}
 
 
 def test_a_refusal_is_the_servers_text_alone(ctxt):
