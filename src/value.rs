@@ -11,8 +11,6 @@
 //! array of a supported dtype becomes the matching array variant; a list
 //! is a string array if every element is a `str`, else a `float64` array.
 
-use std::ffi::CString;
-
 use epics_base_rs::types::{EpicsValue, PvString};
 use numpy::ndarray::ArrayView1;
 use numpy::{Element, PyArray1, PyArrayMethods, PyReadonlyArray1, PyUntypedArrayMethods};
@@ -35,7 +33,7 @@ where
     A: AsRef<[T]> + Clone + Send + 'static,
 {
     let keep = data.clone();
-    let capsule = PyCapsule::new(py, keep, Some(CString::new("repics.array").unwrap()))?;
+    let capsule = PyCapsule::new_with_value(py, keep, c"repics.array")?;
     let view = ArrayView1::from(data.as_ref());
     // SAFETY: `data` and its clone in the capsule read one buffer behind an
     // `Arc` that is never reallocated or written while shared, so the

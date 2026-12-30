@@ -73,11 +73,9 @@ class Dispatcher:
     ``add`` and the lookup in ``plan`` share one lock so an item can never
     reach the dispatcher before its subscription is registered.
 
-    Every dispatcher is shut down at interpreter exit: a thread still
-    parked in the extension when finalization starts would be torn down
-    by the interpreter mid-call (Python 3.12 exits such threads with
-    ``pthread_exit``, which aborts through Rust frames), so the hub is
-    closed and the thread joined while the interpreter is still whole.
+    Every dispatcher is shut down at interpreter exit: its hub is closed
+    and its thread joined while the interpreter is still whole, so a
+    callback that is running can finish.
     """
 
     def __init__(self, hub: Any) -> None:
