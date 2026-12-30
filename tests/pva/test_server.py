@@ -415,3 +415,18 @@ def test_fields_are_put_by_name_whatever_the_pv_is(nt, initial, put, member, sto
                 RepicsContext("pva", conf=S.conf(), useenv=False) as C:
             C.put(P + "fields", values)
         assert np.array_equal(pv.current().raw[member], stored)
+
+
+@pytest.mark.parametrize("code", "?bBhHiIlLfd")
+def test_an_image_put_leaves_the_alarm_and_the_time_alone(code):
+    nt = NTNDArray()
+    held = nt.wrap(np.zeros((2, 2)), timestamp=17.0, severity=2)
+    held.codec = {"name": "lz4", "parameters": 5}
+    pv = SharedPV(handler=_Storing(), nt=nt, initial=held)
+    image = np.arange(6).reshape(2, 3).astype(code)
+    with Server(providers=[{P + "image": pv}], isolate=True) as S, RepicsContext("pva", conf=S.conf(), useenv=False) as C:
+        C.put(P + "image", image)
+        got = C.get(P + "image")
+    assert (got.dtype, got.tolist(), got.attrib) == (image.dtype, image.tolist(), {"ColorMode": 0})
+    assert (got.raw.alarm.severity, got.raw.timeStamp.secondsPastEpoch) == (2, 17)
+    assert got.raw.codec.todict() == {"name": "", "parameters": None}

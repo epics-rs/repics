@@ -597,8 +597,11 @@ class NTNDArray(NTBase):
         return _finish(out, V)
 
     def assign(self, V: Value, py: Any) -> None:
-        for k, v in self.wrap(py).todict().items():
-            V[k] = v
+        W = self.wrap(py)
+        if "codec" in V:  # an array is not compressed, whatever the PV held
+            V["codec"] = {"name": "", "parameters": None}
+        for k in W.changedSet():
+            V[k] = W[k]
 
 
 def translateNDAttribute(name: str, value: Any) -> dict:
