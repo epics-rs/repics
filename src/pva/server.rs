@@ -19,7 +19,7 @@
 //! and a slow client holds back nothing but its own ring.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
@@ -133,6 +133,11 @@ impl ServerOperation {
     /// The client's account as authenticated by the server.
     fn account(&self) -> Cow<'_, str> {
         self.creds.account.as_str_lossy()
+    }
+
+    /// The groups the server's host knows the account to be in.
+    fn roles(&self) -> HashSet<Cow<'_, str>> {
+        self.creds.roles.iter().map(|r| r.as_str_lossy()).collect()
     }
 
     /// The authentication method (`"anonymous"`, `"ca"`, `"x509"`, ...).

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 
@@ -16,6 +17,10 @@ p4p = pytest.importorskip("p4p")
 
 from p4p.client.thread import Context, RemoteError  # noqa: E402
 from p4p.nt import NTURI  # noqa: E402
+from p4p.nt import NTScalar as P4PNTScalar  # noqa: E402
+from p4p.server import Server as P4PServer  # noqa: E402
+from p4p.server import StaticProvider as P4PStaticProvider  # noqa: E402
+from p4p.server.thread import SharedPV as P4PSharedPV  # noqa: E402
 
 P = "repics-srv-test:"
 
@@ -142,6 +147,26 @@ def test_put_handler_sees_merged_value(client, served):
     assert v.raw.display.description == "hi"
     assert v.raw.display.units == ""  # unmarked fields hold the server's current value
     assert client.get(P + "scalar").raw.display.description == "hi"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no account database is read there")
+def test_the_roles_are_those_p4p_sees():
+    seen = []
+
+    class Asking:
+        def put(self, pv, op):
+            seen.append(op.roles())
+            op.done()
+
+    def serve(server, shared_pv, provider, nt):
+        provider.add(P + "roles", shared_pv(handler=Asking(), nt=nt("i"), initial=0))
+        with server(providers=[provider], isolate=True) as S:
+            with Context("pva", conf=S.conf(), useenv=False) as C:
+                C.put(P + "roles", 1)
+
+    serve(Server, SharedPV, StaticProvider("ours"), NTScalar)
+    serve(P4PServer, P4PSharedPV, P4PStaticProvider("theirs"), P4PNTScalar)
+    assert seen[0] == seen[1] != set()
 
 
 def test_rpc(client):

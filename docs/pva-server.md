@@ -115,6 +115,7 @@ garbage-collected is answered `SharedPV no longer exists`.
 | `name()` | the PV name the client used |
 | `peer()` | `host:port` of the client |
 | `account()` | the client's account as authenticated by the server |
+| `roles()` | a `set` of the groups that account is in, looked up on the server's host |
 | `method()` | the authentication method (`"anonymous"`, `"ca"`, `"x509"`, ...) |
 | `pvRequest()` | the pvRequest the client sent as a `Value`, or `None` when it sent no options |
 | `value()` | put: the PV's value with the client's fields applied and marked; rpc: the argument |
