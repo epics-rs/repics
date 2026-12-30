@@ -28,9 +28,9 @@ use crate::runtime::{
     Held, block_on, close_on, into_py_future, join_all, results_to_py, results_to_py_owned,
 };
 
-/// Ops carry their own deadline (`bounded`), so the client's internal
-/// op-timeout only has to be long enough never to fire first.
-const INNER_TIMEOUT: Duration = Duration::from_secs(3600);
+/// Ops carry their own deadline (`bounded`) or none, so the client's
+/// internal op-timeout must never fire.
+const INNER_TIMEOUT: Duration = Duration::MAX;
 
 pub(super) fn parse_request(request: Option<&str>) -> PyResult<Option<PvRequestExpr>> {
     match request {

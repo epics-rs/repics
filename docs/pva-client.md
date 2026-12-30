@@ -60,7 +60,9 @@ and the result is a list in the same order.
 | `monitor(name, cb, request=None, notify_disconnect=False, queue=None, limit=None)` | subscribe; see below. The asyncio flavour has no `queue` argument |
 
 In the asyncio flavour every method except `monitor` is a coroutine; list
-forms run concurrently.
+forms run concurrently. Its `rpc` has `timeout=None` as the default: it
+waits until the command has answered, also for a name that never
+resolves.
 
 A name that never resolves raises `PvaTimeout` when the deadline passes.
 A server-side failure raises `PvaRemoteError`. A channel lost while an

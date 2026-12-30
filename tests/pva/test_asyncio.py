@@ -88,6 +88,20 @@ def test_client_rpc_without_an_argument(p4p_conf, pvname):
     asyncio.run(main())
 
 
+def test_client_rpc_waits_for_a_slow_command(p4p_conf, pvname):
+    async def main():
+        async with Context("pva", conf=p4p_conf, useenv=False) as C:
+            waited, limited = await asyncio.gather(
+                C.rpc(pvname("slow"), None),
+                C.rpc(pvname("slow"), None, timeout=0.3),
+                return_exceptions=True,
+            )
+            assert waited is None
+            assert isinstance(limited, PvaTimeout)
+
+    asyncio.run(main())
+
+
 def test_client_monitor_with_coroutine_callback(p4p_pvs, p4p_conf, pvname):
     async def main():
         got = []

@@ -138,7 +138,7 @@ class Context:
         results = settle_puts(await self._raw.put_many_async(entries, build, timeout, connect_timeout), throw)
         return results if _is_list(name) else results[0]
 
-    async def rpc(self, name: str, value: Value | None, request: Any = None, timeout: float | None = 5.0, throw: bool = True) -> Any:
+    async def rpc(self, name: str, value: Value | None, request: Any = None, timeout: float | None = None, throw: bool = True) -> Any:
         async def one() -> Any:
             V = await self._raw.rpc_async(name, rpc_argument(value), request, timeout)
             return self._wrapping.unwrap(V, name)
