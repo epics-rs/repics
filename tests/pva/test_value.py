@@ -297,3 +297,20 @@ def test_a_table_column_named_as_a_pv():
     assert v["value"].todict()["X:Y.VAL"].tolist() == [1.5, 2.5]
     t.assign(v, [{"X:Y.VAL": 4.5, "plain": 5.0}])
     assert v["value"].todict()["X:Y.VAL"].tolist() == [4.5]
+
+
+def test_bytes_are_the_text_they_hold():
+    U = ("U", None, [("i", "i"), ("s", "s")])
+    T = Type([("s", "s"), ("i", "i"), ("as", "as"), ("u", U), ("v", "v")])
+    text = "µm".encode()
+    V = Value(T, {"s": text, "i": b"42", "as": [text, "nm"], "u": text, "v": text})
+    assert (V.s, V.i, V["as"], V.u, V.v) == ("µm", 42, ["µm", "nm"], "µm", "µm")
+    V["as"], V.v = text, [text, "nm"]
+    assert (V["as"], V.v) == (["µm"], ["µm", "nm"])
+    V["as"] = np.array([b"mm", b"nm"])
+    assert V["as"] == ["mm", "nm"]
+    V["as"] = b""
+    assert V["as"] == []
+    with pytest.raises(ValueError, match="utf-8"):
+        V.s = b"\xff"
+    assert V.s == "µm"

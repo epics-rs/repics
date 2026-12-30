@@ -159,6 +159,9 @@ unknown name raises `KeyError`.
 | union | `(member_name, value)` selects that member; a bare value picks the first member that accepts its Python type (string for `str`, bool for `bool`, any numeric for `int`, float or double for `float`, an array member for an array, a structure member for a `dict`); `None` unselects. No match raises `ValueError` |
 | variant | any scalar, string, array or dict; the stored type is inferred from the Python type (`int` becomes long, `float` double) |
 
+`bytes` are taken as the `str` they decode to as UTF-8. For a string array
+`b""` is no element, where `""` is one.
+
 `select(field, selector=None)` selects union member `selector` of `field`
 (or unselects with `None`) without assigning a value.
 

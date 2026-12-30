@@ -12,6 +12,7 @@
 //! holding a clone of that array as the numpy array's base object
 //! (`crate::value::shared_to_numpy`, shared with the CA path).
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -25,7 +26,7 @@ use numpy::{Element, PyReadonlyArray1};
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyAttributeError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PySet, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PySet, PyString, PyTuple};
 
 // ---------------------------------------------------------------------------
 // Descriptor helpers
@@ -1155,9 +1156,21 @@ fn type_name(obj: &Bound<'_, PyAny>) -> String {
         .unwrap_or_default()
 }
 
+fn is_text(obj: &Bound<'_, PyAny>) -> bool {
+    obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>()
+}
+
+/// A `str`, or the UTF-8 that `bytes` hold; `None` for any other object.
+fn text<'a>(obj: &'a Bound<'_, PyAny>) -> PyResult<Option<Cow<'a, str>>> {
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        let s: String = b.call_method0("decode")?.extract()?;
+        return Ok(Some(s.into()));
+    }
+    obj.cast::<PyString>().ok().map(|s| s.to_cow()).transpose()
+}
+
 pub fn py_to_scalar(obj: &Bound<'_, PyAny>, st: ScalarType) -> PyResult<ScalarValue> {
-    if let Ok(s) = obj.cast::<PyString>() {
-        let s = s.to_cow()?;
+    if let Some(s) = text(obj)? {
         return ScalarValue::parse(st, &s).map_err(PyValueError::new_err);
     }
     if let Ok(b) = obj.cast::<PyBool>() {
@@ -1273,11 +1286,20 @@ pub fn py_to_array(
         ScalarType::Float => TypedScalarArray::Float(to_arc(py, obj, d)?),
         ScalarType::Double => TypedScalarArray::Double(to_arc(py, obj, d)?),
         ScalarType::String => {
-            let items = if obj.cast::<PyString>().is_ok() {
-                vec![obj.str()?.to_cow()?.as_ref().into()]
+            let empty = |b: &Bound<'_, PyBytes>| b.as_bytes().is_empty();
+            let items = if obj.cast::<PyBytes>().is_ok_and(empty) {
+                vec![]
+            } else if let Some(s) = text(obj)? {
+                vec![s.as_ref().into()]
             } else {
                 obj.try_iter()?
-                    .map(|it| Ok(it?.str()?.to_cow()?.as_ref().into()))
+                    .map(|it| {
+                        let it = it?;
+                        Ok(match text(&it)? {
+                            Some(s) => s.as_ref().into(),
+                            None => it.str()?.to_cow()?.as_ref().into(),
+                        })
+                    })
                     .collect::<PyResult<Vec<_>>>()?
             };
             TypedScalarArray::String(items.into())
@@ -1304,7 +1326,7 @@ fn infer_desc(obj: &Bound<'_, PyAny>) -> PyResult<Option<FieldDesc>> {
     if obj.cast::<PyFloat>().is_ok() {
         return Ok(Some(FieldDesc::Scalar(ScalarType::Double)));
     }
-    if obj.cast::<PyString>().is_ok() {
+    if is_text(obj) {
         return Ok(Some(FieldDesc::Scalar(ScalarType::String)));
     }
     if obj.hasattr("dtype")? && obj.hasattr("shape")? {
@@ -1332,7 +1354,7 @@ fn infer_desc(obj: &Bound<'_, PyAny>) -> PyResult<Option<FieldDesc>> {
         }));
     }
     if let Ok(list) = obj.cast::<PyList>() {
-        let all_str = list.len() > 0 && list.iter().all(|e| e.is_instance_of::<PyString>());
+        let all_str = list.len() > 0 && list.iter().all(|e| is_text(&e));
         return Ok(Some(FieldDesc::ScalarArray(if all_str {
             ScalarType::String
         } else {
