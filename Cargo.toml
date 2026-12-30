@@ -24,5 +24,8 @@ tokio-util = "0.7"
 bytes = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [profile.release]
 strip = "symbols"

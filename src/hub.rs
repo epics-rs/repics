@@ -25,7 +25,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::ca::{CaChannel, Drain, Snapshot, duration_or_forever, monitor_count};
 use crate::error::map_ca;
-use crate::runtime::{block_on, bounded, into_py_future, runtime};
+use crate::runtime::{Held, block_on, bounded, close_on, into_py_future, runtime};
 
 /// What a subscription task tells Python. The `u8` codes are the wire
 /// between the two sides and are mirrored in `repics._monitor`.
@@ -267,19 +267,20 @@ async fn run_subscription(
 /// One queue fed by any number of subscriptions. See the module docs.
 #[pyclass(frozen, module = "repics._repics")]
 pub struct MonitorHub {
-    tx: mpsc::Sender<Item>,
-    drain: Drain<mpsc::Receiver<Item>>,
-    subs: Mutex<HashMap<u32, mpsc::UnboundedSender<Ctrl>>>,
+    tx: Held<mpsc::Sender<Item>>,
+    drain: Held<Drain<mpsc::Receiver<Item>>>,
+    subs: Held<Mutex<HashMap<u32, mpsc::UnboundedSender<Ctrl>>>>,
     next_id: AtomicU32,
 }
 
 impl MonitorHub {
-    fn send_ctrl(&self, id: u32, c: Ctrl) {
-        let subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+    fn send_ctrl(&self, id: u32, c: Ctrl) -> PyResult<()> {
+        let subs = self.subs.get()?.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = subs.get(&id) {
             // A task that already ended dropped its receiver; nothing to do.
             let _ = tx.send(c);
         }
+        Ok(())
     }
 
     /// Wait for the first item, then take everything already queued, up
@@ -350,9 +351,9 @@ impl MonitorHub {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel(QUEUE);
         Self {
-            tx,
-            drain: Drain::new(rx),
-            subs: Mutex::new(HashMap::new()),
+            tx: Held::new(tx),
+            drain: Held::new(Drain::new(rx)),
+            subs: Held::new(Mutex::new(HashMap::new())),
             next_id: AtomicU32::new(1),
         }
     }
@@ -367,6 +368,7 @@ impl MonitorHub {
     #[allow(clippy::too_many_arguments)]
     fn subscribe(
         &self,
+        py: Python<'_>,
         channel: PyRef<'_, CaChannel>,
         deadband: f64,
         mask: Option<u16>,
@@ -376,10 +378,14 @@ impl MonitorHub {
         connect_timeout: Option<f64>,
         values: bool,
         values_max_count: Option<u32>,
-    ) -> u32 {
+    ) -> PyResult<u32> {
+        let rt = runtime(py)?;
+        let ch = channel.inner()?.clone();
+        let tx = self.tx.get()?.clone();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
         self.subs
+            .get()?
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, ctrl_tx);
@@ -393,36 +399,35 @@ impl MonitorHub {
             values,
             values_max_count,
         };
-        runtime().spawn(run_subscription(
+        rt.spawn(run_subscription(
             id,
             Arc::from(channel.pv_name()),
-            channel.inner().clone(),
+            ch,
             args,
-            self.tx.clone(),
+            tx,
             ctrl_rx,
         ));
-        id
+        Ok(id)
     }
 
     /// Stop one subscription. Its `End` item follows whatever it had
     /// already queued.
     fn close_subscription(&self, id: u32) {
-        let tx = self
-            .subs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
+        let Some(subs) = self.subs.here() else {
+            return;
+        };
+        let tx = subs.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         if let Some(tx) = tx {
             let _ = tx.send(Ctrl::Close);
         }
     }
 
-    fn pause(&self, id: u32) {
-        self.send_ctrl(id, Ctrl::Pause);
+    fn pause(&self, id: u32) -> PyResult<()> {
+        self.send_ctrl(id, Ctrl::Pause)
     }
 
-    fn resume(&self, id: u32) {
-        self.send_ctrl(id, Ctrl::Resume);
+    fn resume(&self, id: u32) -> PyResult<()> {
+        self.send_ctrl(id, Ctrl::Resume)
     }
 
     /// Next batch of `(id, kind, payload)` tuples, oldest first: kind 0 a
@@ -439,7 +444,7 @@ impl MonitorHub {
     ) -> PyResult<Option<Vec<BatchItem>>> {
         block_on(
             py,
-            Self::do_recv_batch(self.drain.clone(), max_items, timeout),
+            Self::do_recv_batch(self.drain.get()?.clone(), max_items, timeout),
         )
     }
 
@@ -452,19 +457,23 @@ impl MonitorHub {
     ) -> PyResult<Bound<'py, PyAny>> {
         into_py_future(
             py,
-            Self::do_recv_batch(self.drain.clone(), max_items, timeout),
+            Self::do_recv_batch(self.drain.get()?.clone(), max_items, timeout),
         )
     }
 
     /// Number of subscriptions not yet closed by `close_subscription`.
     fn __len__(&self) -> usize {
-        self.subs.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.subs
+            .here()
+            .map_or(0, |s| s.lock().unwrap_or_else(|e| e.into_inner()).len())
     }
 
     /// Close every subscription and the queue. A parked `recv_batch`
     /// returns `None`.
     fn close(&self, py: Python<'_>) {
-        self.subs.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        block_on(py, self.drain.close());
+        if let (Some(subs), Some(drain)) = (self.subs.here(), self.drain.here()) {
+            subs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            close_on(py, drain.close());
+        }
     }
 }

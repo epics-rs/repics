@@ -11,6 +11,9 @@ __version__: str
 
 def ca_message(status: int) -> str: ...
 
+def usable() -> None:
+    """Raise in a child whose parent had used repics before the fork."""
+
 # ---------------------------------------------------------------------------
 # Exceptions
 # ---------------------------------------------------------------------------

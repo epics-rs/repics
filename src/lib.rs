@@ -33,6 +33,8 @@ fn _wait_idle(py: Python<'_>, timeout: f64) -> bool {
 fn _repics(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     runtime::configure();
+    runtime::watch_forks()?;
+    m.add_function(wrap_pyfunction!(runtime::usable, m)?)?;
     runtime::init_logging();
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(ca_message, m)?)?;

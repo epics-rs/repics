@@ -10,6 +10,7 @@ from __future__ import annotations
 import threading
 from typing import Any, Callable
 
+from ..._fork import anew_in_child
 from ..._repics import CaWorkQueue
 from ._base import Handler, Server, ServerOperation, SharedPVBase, StaticProvider, deliver, fail_op
 
@@ -40,7 +41,7 @@ class _Pool:
     def __init__(self, workers: int = 4):
         self._queues: list[WorkQueue | None] = [None] * workers
         self._next = 0
-        self._lock = threading.Lock()
+        self._lock = anew_in_child(threading.Lock())
 
     def __call__(self) -> WorkQueue:
         with self._lock:

@@ -38,6 +38,7 @@ from ._dbr import (
     DBR_ENUM_STR,
     ECA_TIMEOUT,
 )
+from ._fork import anew_in_child
 from ._repics import Snapshot, _wait_idle
 from ._value import CaNothing, augment
 
@@ -82,7 +83,7 @@ class Dispatcher:
     def __init__(self, hub: Any) -> None:
         self.hub = hub
         self.subs: dict[int, Any] = {}
-        self.lock = threading.Lock()
+        self.lock = anew_in_child(threading.Lock())
 
     def add(self, sub: Any, *args: Any, **kw: Any) -> int:
         """Open ``hub.subscribe(*args, **kw)`` for ``sub``; its id."""

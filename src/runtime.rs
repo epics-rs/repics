@@ -11,12 +11,15 @@
 //! re-enter `block_on` from inside the runtime.
 
 use std::future::Future;
+use std::mem::ManuallyDrop;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use pyo3::IntoPyObjectExt;
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use tokio::sync::oneshot;
@@ -58,17 +61,116 @@ pub fn init_logging() {
     }
 }
 
-pub fn runtime() -> &'static tokio::runtime::Runtime {
-    pyo3_async_runtimes::tokio::get_runtime()
+const IDLE: u8 = 0;
+const STARTED: u8 = 1;
+/// Forked from a process whose runtime had started: its threads are not in
+/// this process, and its sockets and its epoll instance are the parent's.
+const LOST: u8 = 2;
+
+static STATE: AtomicU8 = AtomicU8::new(IDLE);
+
+/// Have a forked child marked before any of its Python runs: CPython drops
+/// what other threads kept in a `threading.local` ahead of the
+/// `os.register_at_fork` hooks.
+pub fn watch_forks() -> PyResult<()> {
+    #[cfg(unix)]
+    {
+        extern "C" fn in_child() {
+            let _ = STATE.compare_exchange(STARTED, LOST, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        // SAFETY: `in_child` is async-signal-safe: one atomic operation.
+        let rc = unsafe { libc::pthread_atfork(None, None, Some(in_child)) };
+        if rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc).into());
+        }
+    }
+    Ok(())
+}
+
+/// Refuse in a child whose parent had started the runtime.
+#[pyfunction]
+pub fn usable() -> PyResult<()> {
+    if lost() {
+        return Err(PyRuntimeError::new_err(
+            "repics was in use in the parent process before the fork and cannot be used in \
+             the child; start the process with multiprocessing's 'spawn' or 'forkserver' \
+             method, or fork before repics is first used",
+        ));
+    }
+    Ok(())
+}
+
+pub fn lost() -> bool {
+    STATE.load(Ordering::Relaxed) == LOST
+}
+
+/// The runtime, started by the first call. The GIL keeps a fork from
+/// falling between the start and its mark.
+pub fn runtime(_py: Python<'_>) -> PyResult<&'static tokio::runtime::Runtime> {
+    usable()?;
+    if STATE.load(Ordering::Relaxed) == IDLE {
+        STATE.store(STARTED, Ordering::Relaxed);
+    }
+    Ok(pyo3_async_runtimes::tokio::get_runtime())
+}
+
+/// What lives on the runtime. In a child that has lost the runtime nothing
+/// of it may be touched, not even dropped: a socket deregistered there is
+/// gone from the parent's epoll instance, and a lock a runtime thread held
+/// at the fork is never released.
+pub struct Held<T>(ManuallyDrop<T>);
+
+impl<T> Held<T> {
+    pub fn new(value: T) -> Self {
+        Held(ManuallyDrop::new(value))
+    }
+
+    /// For an operation, which a child that has lost the runtime refuses.
+    pub fn get(&self) -> PyResult<&T> {
+        usable()?;
+        Ok(&self.0)
+    }
+
+    /// For what ends or only looks, which does nothing in such a child.
+    pub fn here(&self) -> Option<&T> {
+        (!lost()).then_some(&*self.0)
+    }
+}
+
+impl<T> Drop for Held<T> {
+    fn drop(&mut self) {
+        if !lost() {
+            // SAFETY: dropped here only, and `self` is not used afterwards.
+            unsafe { ManuallyDrop::drop(&mut self.0) }
+        }
+    }
 }
 
 /// Run `fut` to completion on the shared runtime with the GIL released.
-pub fn block_on<F, T>(py: Python<'_>, fut: F) -> T
+pub fn block_on<F, T>(py: Python<'_>, fut: F) -> PyResult<T>
 where
-    F: Future<Output = T> + Send,
+    F: Future<Output = PyResult<T>> + Send,
     T: Send,
 {
-    py.detach(|| runtime().block_on(fut))
+    let rt = runtime(py)?;
+    py.detach(|| rt.block_on(fut))
+}
+
+/// Run `fut`, which ends something, unless the runtime is lost.
+pub fn close_on<F>(py: Python<'_>, fut: F)
+where
+    F: Future<Output = ()> + Send,
+{
+    if let Ok(rt) = runtime(py) {
+        py.detach(|| rt.block_on(fut))
+    }
+}
+
+/// An asyncio future that already has its result.
+pub fn settled<'py>(py: Python<'py>, value: Py<PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let done = pyo3_async_runtimes::get_running_loop(py)?.call_method0("create_future")?;
+    done.call_method1("set_result", (value,))?;
+    Ok(done)
 }
 
 /// Hand `fut` to asyncio as an awaitable.
@@ -85,9 +187,10 @@ where
     F: Future<Output = PyResult<T>> + Send + 'static,
     T: for<'a> IntoPyObject<'a> + Send + 'static,
 {
+    let rt = runtime(py)?;
     let mut fut = Box::pin(fut);
     let ready = {
-        let _guard = runtime().enter();
+        let _guard = rt.enter();
         let mut cx = Context::from_waker(Waker::noop());
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(r) => Some(r),
@@ -95,12 +198,7 @@ where
         }
     };
     match ready {
-        Some(r) => {
-            let value = r?.into_py_any(py)?;
-            let done = pyo3_async_runtimes::get_running_loop(py)?.call_method0("create_future")?;
-            done.call_method1("set_result", (value,))?;
-            Ok(done)
-        }
+        Some(r) => settled(py, r?.into_py_any(py)?),
         None => hand_to_asyncio(py, fut),
     }
 }
@@ -134,6 +232,9 @@ impl Drop for InFlight {
 /// Block until the runtime owes asyncio nothing, or `timeout` passes;
 /// true when idle. Call with the GIL released: the completions need it.
 pub fn wait_idle(timeout: Duration) -> bool {
+    if lost() {
+        return true;
+    }
     let (lock, cv) = &IN_FLIGHT;
     let g = lock.lock().unwrap();
     let (g, _) = cv.wait_timeout_while(g, timeout, |n| *n > 0).unwrap();
@@ -144,14 +245,15 @@ pub fn wait_idle(timeout: Duration) -> bool {
 /// Rust future.
 #[pyclass]
 struct CancelRelay {
-    cancel_tx: Option<oneshot::Sender<()>>,
+    cancel_tx: Held<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
 #[pymethods]
 impl CancelRelay {
-    fn __call__(&mut self, fut: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn __call__(&self, fut: &Bound<'_, PyAny>) -> PyResult<()> {
         if fut.call_method0("cancelled")?.is_truthy()?
-            && let Some(tx) = self.cancel_tx.take()
+            && let Some(cancel_tx) = self.cancel_tx.here()
+            && let Some(tx) = cancel_tx.lock().unwrap().take()
         {
             let _ = tx.send(());
         }
@@ -189,19 +291,20 @@ where
     F: Future<Output = PyResult<T>> + Send + 'static,
     T: for<'a> IntoPyObject<'a> + Send + 'static,
 {
+    let rt = runtime(py)?;
     let locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
     let py_fut = locals.event_loop(py).call_method0("create_future")?;
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     py_fut.call_method1(
         "add_done_callback",
         (CancelRelay {
-            cancel_tx: Some(cancel_tx),
+            cancel_tx: Held::new(Mutex::new(Some(cancel_tx))),
         },),
     )?;
     let target: Py<PyAny> = py_fut.clone().unbind();
     let guard = InFlight::new();
-    runtime().spawn(async move {
-        let inner = runtime().spawn(async move {
+    rt.spawn(async move {
+        let inner = tokio::spawn(async move {
             tokio::select! {
                 biased;
                 r = &mut fut => Some(r),
@@ -215,7 +318,7 @@ where
         });
         let result = match inner.await {
             Ok(r) => r,
-            Err(e) => Some(Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+            Err(e) => Some(Err(PyRuntimeError::new_err(format!(
                 "rust future failed: {e}"
             )))),
         };
@@ -282,7 +385,7 @@ where
     T: Send + 'static,
     F: Future<Output = PyResult<T>> + Send + 'static,
 {
-    let handles: Vec<_> = futs.into_iter().map(|f| runtime().spawn(f)).collect();
+    let handles: Vec<_> = futs.into_iter().map(tokio::spawn).collect();
     let mut out = Vec::with_capacity(handles.len());
     for h in handles {
         out.push(match h.await {

@@ -14,6 +14,7 @@ import logging
 import weakref
 from typing import Any, Callable
 
+from ..._fork import anew_in_child
 from ..._repics import PvaWorkQueue
 from ._base import Handler, Server, ServerOperation, SharedPVBase, StaticProvider, deliver, fail_op
 
@@ -45,12 +46,16 @@ class SharedPV(SharedPVBase):
                  wrap: Callable | None = None, unwrap: Callable | None = None):
         self._loop = asyncio.get_running_loop()
         self._tq = _TaskQueue(self._loop)
-        self._disconnected = asyncio.Event()
-        self._disconnected.set()
-        self._tasks: set[asyncio.Task] = set()
+        self._at_fork_reinit()
+        anew_in_child(self)
         # A collected PV must not leave its drain task waiting forever.
         weakref.finalize(self, self._tq.stop)
         super().__init__(handler=handler, initial=initial, nt=nt, wrap=wrap, unwrap=unwrap)
+
+    def _at_fork_reinit(self) -> None:
+        self._disconnected = asyncio.Event()
+        self._disconnected.set()
+        self._tasks: set[asyncio.Task] = set()
 
     def _queue(self) -> _TaskQueue:
         return self._tq

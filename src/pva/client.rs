@@ -24,7 +24,9 @@ use pyo3::types::PyList;
 
 use super::error::{PvaError, TimeLeft, bounded, map_pva, map_sent};
 use super::value::{Type, Value};
-use crate::runtime::{block_on, into_py_future, join_all, results_to_py, results_to_py_owned};
+use crate::runtime::{
+    Held, block_on, close_on, into_py_future, join_all, results_to_py, results_to_py_owned,
+};
 
 /// Ops carry their own deadline (`bounded`), so the client's internal
 /// op-timeout only has to be long enough never to fire first.
@@ -126,12 +128,12 @@ fn configure(
 /// A pvAccess client context.
 #[pyclass(frozen, module = "repics._repics")]
 pub struct PvaContext {
-    client: Arc<PvaClient>,
+    client: Held<Arc<PvaClient>>,
 }
 
 impl PvaContext {
-    pub(super) fn client(&self) -> Arc<PvaClient> {
-        self.client.clone()
+    pub(super) fn client(&self) -> PyResult<Arc<PvaClient>> {
+        self.client.get().cloned()
     }
 
     /// One [`Self::do_put`] per entry, all against one deadline set now.
@@ -148,7 +150,7 @@ impl PvaContext {
         for (index, (name, request, fetch)) in entries.into_iter().enumerate() {
             let req = parse_request(request.as_deref())?;
             let put = Self::do_put(
-                self.client.clone(),
+                self.client()?,
                 name,
                 req,
                 fetch,
@@ -208,7 +210,7 @@ impl PvaContext {
             Ok(PutOp {
                 ty: op.introspection().clone(),
                 present: Mutex::new(op.take_present()),
-                inner: Mutex::new(Some(op)),
+                inner: Held::new(Mutex::new(Some(op))),
             })
         })
         .await
@@ -310,9 +312,9 @@ impl PvaContext {
             builder = configure(builder, &conf)?;
         }
         // The pool captures the current reactor, so build on the runtime.
-        let client = block_on(py, async move { builder.build() });
+        let client = block_on(py, async move { Ok(builder.build()) })?;
         Ok(PvaContext {
-            client: Arc::new(client),
+            client: Held::new(Arc::new(client)),
         })
     }
 
@@ -325,7 +327,7 @@ impl PvaContext {
         timeout: Option<f64>,
     ) -> PyResult<Value> {
         let req = parse_request(request)?;
-        block_on(py, Self::do_get(self.client.clone(), name, req, timeout))
+        block_on(py, Self::do_get(self.client()?, name, req, timeout))
     }
 
     #[pyo3(signature = (name, request=None, timeout=None))]
@@ -337,7 +339,7 @@ impl PvaContext {
         timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let req = parse_request(request)?;
-        into_py_future(py, Self::do_get(self.client.clone(), name, req, timeout))
+        into_py_future(py, Self::do_get(self.client()?, name, req, timeout))
     }
 
     /// Read every name concurrently, each with its own `request` (one per
@@ -362,9 +364,9 @@ impl PvaContext {
         let mut futs = Vec::with_capacity(names.len());
         for (name, request) in names.into_iter().zip(requests) {
             let req = parse_request(request.as_deref())?;
-            futs.push(Self::do_get(self.client.clone(), name, req, timeout));
+            futs.push(Self::do_get(self.client()?, name, req, timeout));
         }
-        let results = block_on(py, join_all(futs, join_error));
+        let results = block_on(py, async { Ok(join_all(futs, join_error).await) })?;
         results_to_py(py, results)
     }
 
@@ -384,7 +386,7 @@ impl PvaContext {
         connect_timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyList>> {
         let futs = self.put_futs(entries, build, timeout, connect_timeout)?;
-        let results = block_on(py, join_all(futs, join_error));
+        let results = block_on(py, async { Ok(join_all(futs, join_error).await) })?;
         results_to_py(py, results)
     }
 
@@ -406,7 +408,7 @@ impl PvaContext {
 
     #[pyo3(signature = (name, timeout=None))]
     fn info(&self, py: Python<'_>, name: String, timeout: Option<f64>) -> PyResult<Type> {
-        block_on(py, Self::do_info(self.client.clone(), name, timeout))
+        block_on(py, Self::do_info(self.client()?, name, timeout))
     }
 
     #[pyo3(signature = (name, timeout=None))]
@@ -416,7 +418,7 @@ impl PvaContext {
         name: String,
         timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        into_py_future(py, Self::do_info(self.client.clone(), name, timeout))
+        into_py_future(py, Self::do_info(self.client()?, name, timeout))
     }
 
     /// Call `name` with `value` as the argument; `None` for an empty reply.
@@ -433,7 +435,7 @@ impl PvaContext {
         let req = parse_request(request)?;
         block_on(
             py,
-            Self::do_rpc(self.client.clone(), name, desc, field, req, timeout),
+            Self::do_rpc(self.client()?, name, desc, field, req, timeout),
         )
     }
 
@@ -450,14 +452,14 @@ impl PvaContext {
         let req = parse_request(request)?;
         into_py_future(
             py,
-            Self::do_rpc(self.client.clone(), name, desc, field, req, timeout),
+            Self::do_rpc(self.client()?, name, desc, field, req, timeout),
         )
     }
 
     /// Wait until `name` is connected; returns the server address.
     #[pyo3(signature = (name, timeout=None))]
     fn connect(&self, py: Python<'_>, name: String, timeout: Option<f64>) -> PyResult<String> {
-        block_on(py, Self::do_connect(self.client.clone(), name, timeout))
+        block_on(py, Self::do_connect(self.client()?, name, timeout))
     }
 
     #[pyo3(signature = (name, timeout=None))]
@@ -467,13 +469,14 @@ impl PvaContext {
         name: String,
         timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        into_py_future(py, Self::do_connect(self.client.clone(), name, timeout))
+        into_py_future(py, Self::do_connect(self.client()?, name, timeout))
     }
 
     /// Tear down every channel. Live subscriptions see `disconnected`.
     fn close(&self, py: Python<'_>) {
-        let client = self.client.clone();
-        block_on(py, async move { client.close() });
+        if let Some(client) = self.client.here() {
+            close_on(py, async { client.close() });
+        }
     }
 }
 
@@ -493,12 +496,13 @@ impl PvaContext {
 pub struct PutOp {
     ty: Arc<FieldDesc>,
     present: Mutex<Option<(PvField, BitSet)>>,
-    inner: Mutex<Option<ops_v2::PutOp>>,
+    inner: Held<Mutex<Option<ops_v2::PutOp>>>,
 }
 
 impl PutOp {
     fn take(&self) -> PyResult<ops_v2::PutOp> {
         self.inner
+            .get()?
             .lock()
             .unwrap()
             .take()

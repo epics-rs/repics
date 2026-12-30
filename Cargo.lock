@@ -1432,6 +1432,7 @@ dependencies = [
  "epics-base-rs",
  "epics-ca-rs",
  "epics-pva-rs",
+ "libc",
  "numpy",
  "pyo3",
  "pyo3-async-runtimes",
