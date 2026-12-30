@@ -444,6 +444,36 @@ def test_a_variant_takes_a_value_whole():
     assert W.v.todict() == W.av[0].todict() == NEW
 
 
+@pytest.mark.parametrize("put, selected, held", [
+    (lambda s: ("p", {"a": 7}), "p", {**OLD, "a": 7}),
+    (lambda s: ("p", s), "p", {**OLD, "a": 7}),
+    (lambda s: {"a": 7}, "p", {**OLD, "a": 7}),
+    (lambda s: {"a": 7}, "q", {**OLD, "a": 7}),
+    (lambda s: ("p", {"a": 7}), "q", {**NOTHING, "a": 7}),
+    (lambda s: s, "p", {**NOTHING, "a": 7}),
+])
+def test_the_selected_member_of_a_union_keeps_what_it_is_not_given(put, selected, held):
+    S = ("S", None, PART)
+    U = ("U", None, [("i", "i"), ("p", S), ("q", S)])
+    V = parts("s.a", s=NEW)
+    W = Value(Type([("u", U), ("d", ("S", None, [("u", U)]))]), {"u": (selected, OLD), "d": {"u": (selected, OLD)}})
+    W.unmark()
+    W.u = put(V.s)
+    W["d"] = {"u": put(V.s)}
+    assert W.u.todict() == W.d.u.todict() == held
+    assert W.changedSet() == {"u", "d.u"}
+
+
+def test_nothing_given_to_the_selected_member_of_a_union_is_no_change():
+    W = parts(u=("p", OLD), t=OLD)
+    for nothing in ({}, ("p", {}), ("p", W.t)):
+        W.u = nothing
+    assert (W.u.todict(), W.changedSet()) == (OLD, set())
+    W.u = ("i", 3)
+    W.u = ("p", {})
+    assert (W.u.todict(), W.changedSet()) == (NOTHING, {"u"})
+
+
 def test_a_dict_is_a_unions_structure_member():
     members = [("n", "i"), ("s", ("S", None, [("y", "i")]))]
     V = Value(Type([("u", ("U", None, members)), ("au", ("aU", None, members))]))

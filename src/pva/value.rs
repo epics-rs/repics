@@ -544,7 +544,10 @@ impl Value {
         let sub = desc_at(&desc, path).ok_or_else(&missing)?;
         let bit = desc.bit_for_path(path).unwrap_or(0);
         let mut changes = Vec::new();
-        convert(py, sub, &[], bit, obj, &mut changes)?;
+        // Let go before the write, which would otherwise copy the root.
+        let held = self.lock().field.clone();
+        convert(py, sub, field_at(&held, path), &[], bit, obj, &mut changes)?;
+        drop(held);
         let mut g = self.lock();
         let root = &mut *g;
         let target = field_at_mut(Arc::make_mut(&mut root.field), path).ok_or_else(&missing)?;
@@ -1389,27 +1392,39 @@ fn infer_desc(obj: &Bound<'_, PyAny>) -> PyResult<Option<FieldDesc>> {
 
 /// Build a fresh field of `desc` from `obj`.
 fn build(py: Python<'_>, desc: &FieldDesc, obj: &Bound<'_, PyAny>) -> PyResult<PvField> {
+    Ok(build_onto(py, desc, None, obj)?.unwrap_or_else(|| default_value_for(desc)))
+}
+
+/// `held` with what `obj` assigns in it, `None` when that is nothing.
+fn build_onto(
+    py: Python<'_>,
+    desc: &FieldDesc,
+    held: Option<&PvField>,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<Option<PvField>> {
     let mut changes = Vec::new();
-    convert(py, desc, &[], 0, obj, &mut changes)?;
-    let mut f = default_value_for(desc);
+    convert(py, desc, held, &[], 0, obj, &mut changes)?;
+    match changes.as_slice() {
+        [] => return Ok(None),
+        [whole] if whole.names.is_empty() => return Ok(changes.pop().map(|c| c.field)),
+        _ => {}
+    }
+    let mut f = held.cloned().unwrap_or_else(|| default_value_for(desc));
     for c in changes {
         *member_mut(&mut f, c.names.iter().copied())
             .ok_or_else(|| PyKeyError::new_err(c.names.join(".")))? = c.field;
     }
-    Ok(f)
+    Ok(Some(f))
 }
 
-fn pick_union_variant<'a>(
-    variants: &'a [(String, FieldDesc)],
-    obj: &Bound<'_, PyAny>,
-) -> PyResult<(usize, &'a str, &'a FieldDesc)> {
+fn pick_union_variant(variants: &[(String, FieldDesc)], obj: &Bound<'_, PyAny>) -> PyResult<usize> {
     // A dict has no type to infer; it can only be a structure.
     let is_dict = obj.is_instance_of::<PyDict>();
     let wanted = if is_dict { None } else { infer_desc(obj)? };
     if let Some(w @ FieldDesc::Structure { .. }) = &wanted
-        && let Some((i, (n, d))) = variants.iter().enumerate().find(|(_, (_, d))| d == w)
+        && let Some(i) = variants.iter().position(|(_, d)| d == w)
     {
-        return Ok((i, n, d));
+        return Ok(i);
     }
     let pred = |d: &FieldDesc| -> bool {
         match (&wanted, d) {
@@ -1433,8 +1448,8 @@ fn pick_union_variant<'a>(
             _ => false,
         }
     };
-    if let Some((i, (n, d))) = variants.iter().enumerate().find(|(_, (_, d))| pred(d)) {
-        return Ok((i, n, d));
+    if let Some(i) = variants.iter().position(|(_, d)| pred(d)) {
+        return Ok(i);
     }
     // Second pass: any array member for an array, any numeric for a number.
     let loose = |d: &FieldDesc| -> bool {
@@ -1446,8 +1461,8 @@ fn pick_union_variant<'a>(
             _ => false,
         }
     };
-    if let Some((i, (n, d))) = variants.iter().enumerate().find(|(_, (_, d))| loose(d)) {
-        return Ok((i, n, d));
+    if let Some(i) = variants.iter().position(|(_, d)| loose(d)) {
+        return Ok(i);
     }
     Err(PyValueError::new_err(format!(
         "no union member accepts a {}; select one with (name, value)",
@@ -1455,40 +1470,62 @@ fn pick_union_variant<'a>(
     )))
 }
 
+/// The union that `obj` makes of `held`, `None` when it assigns nothing. What
+/// goes into the member selected there leaves that member's other fields
+/// alone; a bare Value is a member of its own.
 fn build_union(
     py: Python<'_>,
     variants: &[(String, FieldDesc)],
+    held: Option<&PvField>,
     obj: &Bound<'_, PyAny>,
-) -> PyResult<PvField> {
+) -> PyResult<Option<PvField>> {
     if obj.is_none() {
-        return Ok(PvField::Union {
+        return Ok(Some(PvField::Union {
             selector: -1,
             variant_name: String::new(),
             value: Box::new(PvField::Null),
-        });
+        }));
     }
-    let (idx, name, vdesc, payload) = if let Ok(t) = obj.cast::<PyTuple>() {
+    let selected = match held {
+        Some(PvField::Union {
+            selector, value, ..
+        }) => usize::try_from(*selector).ok().zip(Some(&**value)),
+        _ => None,
+    };
+    let (idx, payload) = if let Ok(t) = obj.cast::<PyTuple>() {
         if t.len() != 2 {
             return Err(PyValueError::new_err(
                 "union assignment tuple must be (member, value)",
             ));
         }
         let name: String = t.get_item(0)?.extract()?;
-        let (idx, (n, d)) = variants
+        let idx = variants
             .iter()
-            .enumerate()
-            .find(|(_, (n, _))| *n == name)
+            .position(|(n, _)| *n == name)
             .ok_or_else(|| PyKeyError::new_err(format!("union has no member {name:?}")))?;
-        (idx, n.as_str(), d, t.get_item(1)?)
+        (idx, t.get_item(1)?)
     } else {
-        let (idx, n, d) = pick_union_variant(variants, obj)?;
-        (idx, n, d, obj.clone())
+        let structure = |i: &usize| matches!(variants[*i].1, FieldDesc::Structure { .. });
+        let idx = match selected.map(|(i, _)| i).filter(structure) {
+            Some(i) if obj.is_instance_of::<PyDict>() => i,
+            _ => pick_union_variant(variants, obj)?,
+        };
+        (idx, obj.clone())
     };
-    Ok(PvField::Union {
+    let (name, desc) = &variants[idx];
+    let onto = selected
+        .filter(|(i, _)| *i == idx && !obj.is_instance_of::<Value>())
+        .map(|(_, value)| value);
+    let value = match build_onto(py, desc, onto, &payload)? {
+        Some(value) => value,
+        None if onto.is_some() => return Ok(None),
+        None => default_value_for(desc),
+    };
+    Ok(Some(PvField::Union {
         selector: idx as i32,
-        variant_name: name.to_string(),
-        value: Box::new(build(py, vdesc, &payload)?),
-    })
+        variant_name: name.clone(),
+        value: Box::new(value),
+    }))
 }
 
 /// A variant takes a Value as it is, with the members that are not marked.
@@ -1652,17 +1689,18 @@ fn convert_members<'a>(
             });
         } else {
             let obj = member_to_py(py, cdesc, d, v)?;
-            convert(py, cdesc, &names, cbit, obj.bind(py), changes)?;
+            convert(py, cdesc, None, &names, cbit, obj.bind(py), changes)?;
         }
     }
     Ok(())
 }
 
 /// Convert `obj` for the field of type `desc` that `names` lead to (bit index
-/// `bit`) into the changes that assign it.
+/// `bit`) and that holds `held` into the changes that assign it.
 fn convert<'a>(
     py: Python<'_>,
     desc: &'a FieldDesc,
+    held: Option<&PvField>,
     names: &[&'a str],
     bit: usize,
     obj: &Bound<'_, PyAny>,
@@ -1699,7 +1737,12 @@ fn convert<'a>(
             for (k, v) in dict.iter() {
                 let key: String = k.extract()?;
                 let (name, cdesc, cbit) = child(&members, &key)?;
-                convert(py, cdesc, &[names, &[name]].concat(), cbit, &v, changes)?;
+                let held = match held {
+                    Some(PvField::Structure(s)) => s.get_field(name),
+                    _ => None,
+                };
+                let names = [names, &[name]].concat();
+                convert(py, cdesc, held, &names, cbit, &v, changes)?;
             }
             return Ok(());
         }
@@ -1722,18 +1765,21 @@ fn convert<'a>(
             }
             PvField::StructureArray(items)
         }
-        FieldDesc::Union { variants, .. } => build_union(py, variants, obj)?,
+        FieldDesc::Union { variants, .. } => match build_union(py, variants, held, obj)? {
+            Some(union) => union,
+            None => return Ok(()),
+        },
         FieldDesc::UnionArray { variants, .. } => {
             let mut items = Vec::new();
             for it in obj.try_iter()? {
                 let it = it?;
-                match build_union(py, variants, &it)? {
-                    PvField::Union { selector: -1, .. } => items.push(None),
-                    PvField::Union {
+                match build_union(py, variants, None, &it)? {
+                    Some(PvField::Union { selector: -1, .. }) => items.push(None),
+                    Some(PvField::Union {
                         selector,
                         variant_name,
                         value,
-                    } => items.push(Some(UnionItem {
+                    }) => items.push(Some(UnionItem {
                         selector,
                         variant_name,
                         value: *value,
