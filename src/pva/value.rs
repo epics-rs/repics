@@ -1391,7 +1391,9 @@ fn pick_union_variant<'a>(
     variants: &'a [(String, FieldDesc)],
     obj: &Bound<'_, PyAny>,
 ) -> PyResult<(usize, &'a str, &'a FieldDesc)> {
-    let wanted = infer_desc(obj)?;
+    // A dict has no type to infer; it can only be a structure.
+    let is_dict = obj.is_instance_of::<PyDict>();
+    let wanted = if is_dict { None } else { infer_desc(obj)? };
     if let Some(w @ FieldDesc::Structure { .. }) = &wanted
         && let Some((i, (n, d))) = variants.iter().enumerate().find(|(_, (_, d))| d == w)
     {
@@ -1399,6 +1401,7 @@ fn pick_union_variant<'a>(
     }
     let pred = |d: &FieldDesc| -> bool {
         match (&wanted, d) {
+            (None, FieldDesc::Structure { .. }) => is_dict,
             (
                 Some(FieldDesc::Scalar(ScalarType::String)),
                 FieldDesc::Scalar(ScalarType::String),
@@ -1432,14 +1435,6 @@ fn pick_union_variant<'a>(
         }
     };
     if let Some((i, (n, d))) = variants.iter().enumerate().find(|(_, (_, d))| loose(d)) {
-        return Ok((i, n, d));
-    }
-    if obj.cast::<PyDict>().is_ok()
-        && let Some((i, (n, d))) = variants
-            .iter()
-            .enumerate()
-            .find(|(_, (_, d))| matches!(d, FieldDesc::Structure { .. }))
-    {
         return Ok((i, n, d));
     }
     Err(PyValueError::new_err(format!(

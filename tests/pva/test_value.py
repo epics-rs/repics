@@ -360,3 +360,13 @@ def test_a_value_with_structures_in_unions_is_assigned(spec, value, read):
     A = Value(T, {"d": {"f": value}})
     B = Value(T, {"d": A.d})
     assert (read(B.d.f).getID(), read(B.d.f).y) == ("sid", 1)
+
+
+def test_a_dict_is_a_unions_structure_member():
+    members = [("n", "i"), ("s", ("S", None, [("y", "i")]))]
+    V = Value(Type([("u", ("U", None, members)), ("au", ("aU", None, members))]))
+    V.u = {"y": 1}
+    V.au = [{"y": 2}, ("n", 3)]
+    assert (V.u.y, V.au[0].y, V.au[1]) == (1, 2, 3)
+    with pytest.raises(ValueError, match="no union member accepts a dict"):
+        Value(Type([("u", ("U", None, [("n", "i")]))])).u = {"y": 1}
