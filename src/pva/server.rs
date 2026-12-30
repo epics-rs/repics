@@ -795,7 +795,7 @@ impl PvaSharedPV {
 
     /// Declare the type and initial value; clients may connect afterwards.
     fn open(&self, value: &Value) -> PyResult<()> {
-        let (desc, field, marks) = value.snapshot()?;
+        let (desc, field, marks) = value.marked_alone()?;
         self.entry.get()?.open(desc, field, marks)
     }
 

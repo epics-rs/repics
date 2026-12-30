@@ -348,3 +348,19 @@ def test_current_keeps_the_marks_and_an_unmarked_post_is_a_noop():
     pv.close()
     pv.open(V)
     assert set(pv.current().raw.changedSet()) == {"display.description"}
+
+
+def test_a_pv_opens_with_the_marked_members_alone():
+    nt = NTScalar("d", display=True)
+    V = nt.wrap(1.0)
+    V.display.description = "old"
+    V.display.units = "mm"
+    V.unmark()
+    V.display.units = "um"
+    pv = SharedPV()
+    pv.open(V)
+    with Server(providers=[{P + "opened": pv}], isolate=True) as S, \
+            Context("pva", conf=S.conf(), useenv=False, nt=False) as C:
+        got = C.get(P + "opened")
+    assert (got.value, got.display.description, got.display.units) == (0.0, "", "um")
+    assert V.display.description == "old"

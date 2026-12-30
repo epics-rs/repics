@@ -532,6 +532,18 @@ impl Value {
             .collect())
     }
 
+    /// [`Self::snapshot`] with every member that is not marked at its default.
+    pub fn marked_alone(&self) -> PyResult<(Arc<FieldDesc>, PvField, BitSet)> {
+        let (desc, _, marks) = self.snapshot()?;
+        let mut field = default_value_for(&desc);
+        for (path, leaf) in self.marked_leaves()? {
+            if let Some(f) = field_at_mut(&mut field, &path) {
+                *f = leaf;
+            }
+        }
+        Ok((desc, field, marks))
+    }
+
     /// Convert `obj` for the field at `path`, then store what it changes.
     fn assign_at(
         &self,

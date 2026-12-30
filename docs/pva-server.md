@@ -71,7 +71,7 @@ that loop and starts a drain task named `repics.pva.server` on it.
 
 | Method | Meaning |
 | --- | --- |
-| `open(value, nt=None, wrap=None, unwrap=None, **kws)` | declare the type and initial value; clients may connect afterwards. `nt`/`wrap`/`unwrap` given here replace the constructor's. `kws` go to `wrap` (for the NT helpers: `timestamp`, `severity`, `message`) |
+| `open(value, nt=None, wrap=None, unwrap=None, **kws)` | declare the type and initial value; clients may connect afterwards. Fields that a `Value` does not mark open at their defaults. `nt`/`wrap`/`unwrap` given here replace the constructor's. `kws` go to `wrap` (for the NT helpers: `timestamp`, `severity`, `message`) |
 | `post(value, **kws)` | wrap `value`, apply its marked fields to the stored value and deliver them to every subscriber. Unmarked fields keep their stored value |
 | `close(destroy=False, sync=False, timeout=None)` | drop the value and disconnect every client. Thread flavour: with `sync=True` block until the last-disconnect edge has run (`timeout` seconds). asyncio flavour: with `sync=True` return an awaitable that resolves once in-flight handler tasks and the last-disconnect edge are done, else return `None`. `destroy` is accepted and unused |
 | `isOpen()` | whether a value is held |
