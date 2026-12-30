@@ -605,9 +605,9 @@ def translateNDAttribute(name: str, value: Any) -> dict:
     if isinstance(value, Value) and "value" in value:
         out = {"name": name, "value": value["value"]}
         if "alarm" in value:
-            out["alarm"] = value["alarm"]
+            out["alarm"] = value["alarm"].todict()
         if "timeStamp" in value:
-            out["timeStamp"] = value["timeStamp"]
+            out["timeStamp"] = value["timeStamp"].todict()
         return out
     return {"name": name, "value": value}
 

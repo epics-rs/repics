@@ -97,6 +97,15 @@ def test_ntndarray_round_trip_shape_and_dtype():
     np.testing.assert_array_equal(out, img)
 
 
+def test_an_attribute_keeps_the_alarm_and_time_of_a_partly_marked_value():
+    A = NTScalar("d").wrap(4.0, timestamp=(100, 7), severity=2)
+    A.unmark()
+    A.value = 4.0
+    V = NTNDArray().wrap(np.zeros((2, 2), "u1"), attrib={"gain": A})
+    a = next(a for a in V.attribute if a.name == "gain")
+    assert (a.value, a.alarm.severity, a.timeStamp.secondsPastEpoch, a.timeStamp.nanoseconds) == (4.0, 2, 100, 7)
+
+
 def test_an_array_may_lie_anyhow_in_memory():
     packed = np.frombuffer(b"\0" + np.arange(12, dtype="u2").tobytes(), "<u2", offset=1)
     assert not packed.flags.aligned
