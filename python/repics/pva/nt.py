@@ -434,7 +434,17 @@ class NTTable(NTBase):
         return _finish(out, V)
 
     def assign(self, V: Value, py: Any) -> None:
-        V["value"] = self.wrap(py)["value"].todict()
+        if self.labels or isinstance(py, Value):
+            V["value"] = self.wrap(py)["value"].todict()
+            return
+        # a Context's own helper names no columns: the table's are meant
+        cols: dict[str, list] = {L: [] for L in V["value"]}
+        for row in py:
+            for L in row:
+                if L not in cols:
+                    raise KeyError(f"the table has no column {L!r}")
+                cols[L].append(row[L])
+        V["value"] = cols
 
 
 class NTNDArray(NTBase):

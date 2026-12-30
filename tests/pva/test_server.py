@@ -376,3 +376,19 @@ def test_a_member_whose_name_holds_a_dot_is_served_and_not_dropped_from_a_put():
         assert C.get(P + "dotted").value.todict()["det.x"].tolist() == [1.0]
         with pytest.raises(PvaError, match="nothing to put"):
             C.put(P + "dotted", {"value": {"det.x": [3.0]}})
+
+
+class _Storing(Handler):
+    def put(self, pv, op):
+        pv.post(op.value().raw)
+        op.done()
+
+
+def test_rows_are_put_to_a_table_by_its_columns():
+    pv = SharedPV(nt=NTTable([("name", "s"), ("x", "d")]), initial=[{"name": "a", "x": 1.0}], handler=_Storing())
+    with Server(providers=[{P + "rows": pv}], isolate=True) as S, RepicsContext("pva", conf=S.conf(), useenv=False) as C:
+        for rows in ([{"name": "b", "x": 2.0}, {"name": "c", "x": 3.0}], []):
+            C.put(P + "rows", rows)
+            assert [dict(r) for r in C.get(P + "rows")] == rows
+        with pytest.raises(KeyError, match="no column 'y'"):
+            C.put(P + "rows", [{"y": 1.0}])
