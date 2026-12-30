@@ -87,12 +87,13 @@ are never closed; `purge_channel_caches()` drops the cache entries. Set the
 | `CaDisconnected` | the channel is not connected (subclass of `CaError`) |
 | `CaNothing(name, errorcode)` | `throw=False` results and some monitor callbacks; a falsy `CaError` subclass |
 | `PvaError` | PVA failures |
-| `PvaTimeout` | a PVA deadline expired, including an unresolved name |
-| `PvaDisconnected` | the channel disconnected while an operation was pending |
-| `PvaRemoteError` | the server answered with an error |
+| `PvaTimeout` | a PVA deadline expired, including an unresolved name (also a `TimeoutError`) |
+| `PvaDisconnected` | the channel disconnected while an operation was pending (also a `RuntimeError`) |
+| `PvaRemoteError` | the server answered with an error (also a `RuntimeError`) |
 
 `repics.pva` also exports the aliases `Disconnected`, `RemoteError` and
-`TimeoutError` for the three PVA subclasses, plus `Finished` and `Cancelled`.
+`TimeoutError` for the three PVA subclasses, plus `Finished` (a
+`Disconnected`) and `Cancelled` (a `RuntimeError`).
 
 ## How the examples were produced
 

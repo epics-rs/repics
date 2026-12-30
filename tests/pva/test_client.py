@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import pickle
 import threading
 import time
 
 import numpy as np
 import pytest
 
-from repics import PvaRemoteError, PvaTimeout
-from repics.pva import Context, Disconnected, Value
+from repics import CaError, PvaDisconnected, PvaError, PvaRemoteError, PvaTimeout
+from repics.pva import Cancelled, Context, Disconnected, Finished, Value
 from repics.pva.nt import NTURI
 
 IMAGE_SHAPE = (1000, 1000)
@@ -302,6 +304,20 @@ def test_a_refusal_is_the_servers_text_alone(ctxt):
     with pytest.raises(PvaRemoteError) as put:
         ctxt.put(name("refusing"), 1)
     assert str(rpc.value) == str(put.value) == "not while it moves"
+
+
+def test_the_errors_are_the_builtins_p4p_raises(ctxt):
+    with pytest.raises(TimeoutError, match="timed out after 0.2 s"):
+        ctxt.rpc(name("nobody-serves-this"), None, timeout=0.2)
+    with pytest.raises(RuntimeError, match="not while it moves"):
+        ctxt.rpc(name("refusing"), None)
+    assert issubclass(PvaTimeout, asyncio.TimeoutError)
+    assert issubclass(PvaDisconnected, RuntimeError)
+    assert issubclass(Finished, Disconnected) and issubclass(Cancelled, RuntimeError)
+    for cls in (PvaTimeout, PvaDisconnected, PvaRemoteError):
+        assert issubclass(cls, PvaError) and not issubclass(cls, CaError)
+        e = pickle.loads(pickle.dumps(cls("why")))
+        assert (type(e), repr(e)) == (cls, f"{cls.__name__}('why')")
 
 
 def test_monitor(ctxt, p4p_pvs):

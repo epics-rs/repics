@@ -1,34 +1,19 @@
 //! The pvAccess exception family and the `PvaError` mapping.
 //!
 //! Kept apart from the CA family so `except CaError` never catches a PVA
-//! failure and vice versa; both derive from `Exception` only.
+//! failure and vice versa. The classes are Python's, in `repics._errors`:
+//! `create_exception!` gives a class one base only.
 
 use epics_pva_rs::PvaError as RsPvaError;
-use pyo3::create_exception;
-use pyo3::exceptions::PyException;
+use pyo3::import_exception;
 use pyo3::prelude::*;
 
 use crate::error::timed_out_after;
 
-create_exception!(repics, PvaError, PyException, "pvAccess operation failed.");
-create_exception!(
-    repics,
-    PvaTimeout,
-    PvaError,
-    "pvAccess operation timed out."
-);
-create_exception!(
-    repics,
-    PvaDisconnected,
-    PvaError,
-    "The channel is not connected."
-);
-create_exception!(
-    repics,
-    PvaRemoteError,
-    PvaError,
-    "The server rejected the operation."
-);
+import_exception!(repics._errors, PvaError);
+import_exception!(repics._errors, PvaTimeout);
+import_exception!(repics._errors, PvaDisconnected);
+import_exception!(repics._errors, PvaRemoteError);
 
 pub fn map_pva(e: RsPvaError) -> PyErr {
     match e {

@@ -119,7 +119,8 @@ def test_class_members_match(name: str):
 def test_class_bases_match(name: str):
     cls = getattr(ext, name)
     bases = [b.id for b in CLASSES[name].bases if isinstance(b, ast.Name)]
-    live = [b.__name__ for b in cls.__bases__ if b is not object]
+    # Python 3.10 has two classes named TimeoutError, the builtin and asyncio's.
+    live = list(dict.fromkeys(b.__name__ for b in cls.__bases__ if b is not object))
     assert bases == live, name
 
 

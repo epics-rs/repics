@@ -18,11 +18,11 @@ RemoteError = PvaRemoteError
 TimeoutError = PvaTimeout  # noqa: A001 - p4p spells it this way
 
 
-class Finished(PvaError):
+class Finished(Disconnected):
     """The server ended the subscription."""
 
 
-class Cancelled(PvaError):
+class Cancelled(PvaError, RuntimeError):
     """The operation was cancelled locally."""
 
 
