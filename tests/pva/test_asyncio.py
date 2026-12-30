@@ -547,7 +547,8 @@ def test_server_that_is_idle_fails_put_without_done(linger):
 
 def test_cancelled_awaitable_goes_with_its_last_reference():
     async def main():
-        fut = _repics.PvaWorkQueue().recv_async()
+        q = _repics.PvaWorkQueue()  # kept: a queue that goes ends the wait by itself
+        fut = q.recv_async()
         ref = weakref.ref(fut)
         fut.cancel()
         await asyncio.wait([fut])
