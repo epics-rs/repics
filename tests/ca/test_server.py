@@ -8,6 +8,8 @@ context is reset on teardown so the softioc-backed CA tests are unaffected.
 
 from __future__ import annotations
 
+import subprocess
+import sys
 import threading
 import time
 
@@ -171,3 +173,36 @@ def test_current_and_close(served):
     pv.open(5.0)
     assert pv.isOpen()
     assert pv.current() == 5.0
+
+
+_CLOSE_WHILE_POSTING = """
+import threading
+from repics.ca.server import Server, SharedPV, StaticProvider
+pv = SharedPV(initial=1.0)
+provider = StaticProvider("race")
+provider.add("repics-ca-race", pv)
+stop = threading.Event()
+
+def post():
+    while not stop.is_set():
+        try:
+            pv.post(2.0)
+        except Exception as e:
+            assert "not open" in str(e)
+        pv.current()
+        pv.isOpen()
+
+with Server(providers=[provider], isolate=True):
+    t = threading.Thread(target=post)
+    t.start()
+    for i in range(2000):
+        pv.close()
+        pv.open(float(i))
+    stop.set()
+    t.join()
+"""
+
+
+def test_close_and_open_while_another_thread_posts():
+    # A deadlock stops the whole interpreter, so it is watched from outside.
+    subprocess.run([sys.executable, "-c", _CLOSE_WHILE_POSTING], timeout=120, check=True)

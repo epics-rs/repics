@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 
@@ -104,3 +107,116 @@ def test_nturi():
     assert set(W.query.keys()) == {"a"} and W.query.a == 2.0
     with pytest.raises(ValueError, match="Unable to initialize NTURI"):
         nt.wrap("pv:name", kws={"zzz": 1})
+
+
+_PYTHON_INSIDE_A_VALUE = """
+import threading
+from repics.pva import Type, Value
+pair = ("S", None, [("p", "i"), ("q", "i")])
+v = Value(
+    Type([("s", "s"), ("x", "d"), ("d", "ad"), ("l", "as"), ("a", pair), ("b", pair), ("any", "v")]),
+    {"x": 1.5, "b": {"p": 3, "q": 4}},
+)
+
+class Text:
+    def __init__(self, text):
+        self.text = text
+
+    def __str__(self):
+        return self.text()
+
+class Seven:
+    def __index__(self):
+        v["a.q"] = 8
+        return 7
+
+def while_read(name, value):
+    done = threading.Event()
+
+    def read():
+        while not done.is_set():
+            v[name]
+            v.todict()
+
+    t = threading.Thread(target=read)
+    t.start()
+    for _ in range(200):
+        v[name] = value
+    done.set()
+    t.join()
+
+def slow():
+    threading.Event().wait(0.001)
+    return "slow"
+"""
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param("v['a'] = v['b']; assert v.todict()['a'] == {'p': 3, 'q': 4}", id="own-structure"),
+        pytest.param("v['any'] = v['b']; assert v['any'].todict() == {'p': 3, 'q': 4}", id="own-variant"),
+        pytest.param("v['s'] = Text(lambda: str(v['x'])); assert v['s'] == '1.5'", id="text-reads"),
+        pytest.param("v['a'] = {'p': Seven()}; assert v.todict()['a'] == {'p': 7, 'q': 8}", id="number-writes"),
+        pytest.param("while_read('s', Text(slow))", id="threads-text"),
+        pytest.param("while_read('l', [Text(slow)] * 5)", id="threads-text-list"),
+        pytest.param("while_read('d', [1.0] * 50000)", id="threads-list"),
+    ],
+)
+def test_assignment_that_runs_python(case):
+    # A deadlock stops the whole interpreter, so it is watched from outside.
+    subprocess.run([sys.executable, "-c", _PYTHON_INSIDE_A_VALUE + case], timeout=60, check=True)
+
+
+def test_a_refused_dict_changes_nothing():
+    v = Value(Type([("a", ("S", None, [("p", "i"), ("q", "i")]))]))
+    with pytest.raises(KeyError, match="nope"):
+        v["a"] = {"p": 1, "nope": 2}
+    assert v.a.p == 0 and not v.changed()
+
+
+_DOTTED = ("S", None, [("a.b", "i")])
+
+
+@pytest.mark.parametrize(
+    "members, value, back",
+    [
+        pytest.param([("a.b", "i"), ("c", "s")], {"a.b": 7}, {"a.b": 7, "c": ""}, id="at-the-top"),
+        pytest.param([("s", _DOTTED)], {"s": {"a.b": 7}}, {"s": {"a.b": 7}}, id="structure"),
+        pytest.param([("s.t", _DOTTED)], {"s.t": {"a.b": 7}}, {"s.t": {"a.b": 7}}, id="dotted-structure"),
+        pytest.param([("l", ("aS", None, _DOTTED[2]))], {"l": [{"a.b": 7}]}, {"l": [{"a.b": 7}]}, id="structure-array"),
+        pytest.param(
+            [("a", ("S", None, [("b", "s")])), ("a.b", "i")],
+            {"a.b": 7},
+            {"a": {"b": ""}, "a.b": 7},
+            id="beside-the-same-path",
+        ),
+        pytest.param([("", "i"), ("c", "s")], {"": 7}, {"": 7, "c": ""}, id="empty"),
+    ],
+)
+def test_a_member_name_is_no_path(members, value, back):
+    v = Value(Type(members), value)
+    assert v.todict() == back
+    assert Value(v.type(), v).todict() == back
+    assert Value(Type([("any", "v")]), {"any": v}).todict() == {"any": back}
+
+
+def test_a_dotted_member_below_a_view():
+    v = Value(Type([("o", ("S", None, [("s", _DOTTED)]))]))
+    v["o.s"] = {"a.b": 7}
+    assert v.todict() == {"o": {"s": {"a.b": 7}}}
+    v["o"]["s"] = {"a.b": 8}
+    assert v.todict() == {"o": {"s": {"a.b": 8}}}
+
+
+def test_a_dotted_member_in_a_union():
+    v = Value(Type([("u", ("U", None, [("m", _DOTTED)]))]), {"u": ("m", {"a.b": 7})})
+    assert v.todict() == {"u": {"a.b": 7}}
+
+
+def test_a_table_column_named_as_a_pv():
+    t = NTTable([("X:Y.VAL", "d"), ("plain", "d")])
+    v = t.wrap([{"X:Y.VAL": 1.5, "plain": 2.0}, {"X:Y.VAL": 2.5, "plain": 3.0}])
+    assert v["value"].todict()["X:Y.VAL"].tolist() == [1.5, 2.5]
+    t.assign(v, [{"X:Y.VAL": 4.5, "plain": 5.0}])
+    assert v["value"].todict()["X:Y.VAL"].tolist() == [4.5]
